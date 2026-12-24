@@ -1,0 +1,21 @@
+[package]
+name = "vcomp"
+version = "0.1.0"
+edition = "2021"
+description = "A simple 64-bit virtual computer: variable-length ISA, assembler, PIT, debugger"
+
+[lib]
+name = "vcomp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vcomp"
+path = "src/main.rs"
+
+[features]
+# `cargo build --no-default-features` gives the dependency-free emulator without the TUI
+default = ["tui"]
+tui = ["dep:ratatui"]
+
+[dependencies]
+ratatui = { version = "0.30.2", optional = true }
