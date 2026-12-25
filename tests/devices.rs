@@ -20,6 +20,14 @@ fn store64(addr: u64, v: u64) -> Vec<u32> {
     c
 }
 
+/// Code that stores the byte `v` to physical address `addr` (the UART takes bytes only).
+fn store8(addr: u64, v: u8) -> Vec<u32> {
+    let mut c = li(30, addr);
+    c.extend(li(29, v as u64));
+    c.push(sb(30, 29, 0));
+    c
+}
+
 /// Code that loads the 8-byte slot at `addr` into `rd`.
 fn load64(rd: u32, addr: u64) -> Vec<u32> {
     let mut c = li(30, addr);
@@ -44,16 +52,14 @@ fn q(cpu: &Cpu, addr: u64) -> u64 {
 // ---------------------------------------------------------------- console and system
 
 #[test]
-fn the_console_prints_bytes_decimal_and_hex() {
+fn the_uart_prints_the_bytes_written_to_it() {
     let mut c = Vec::new();
-    c.extend(store64(dev(CON_OUT), b'h' as u64));
-    c.extend(store64(dev(CON_OUT), b'i' as u64));
-    c.extend(store64(dev(CON_DEC), (-42i64) as u64));
-    c.extend(store64(dev(CON_UDEC), (-1i64) as u64));
-    c.extend(store64(dev(CON_HEX), 0xdead_beef));
+    for b in *b"hi 0x7f\n" {
+        c.extend(store8(UART_BASE, b));
+    }
     let r = run(&finish(c), 10_000);
     assert_eq!(r.result, Ok(0));
-    assert_eq!(r.text(), "hi-42184467440737095516150xdeadbeef");
+    assert_eq!(r.text(), "hi 0x7f\n");
 }
 
 #[test]
@@ -76,7 +82,7 @@ fn ram_size_and_the_clock_can_be_read() {
 #[test]
 fn a_device_access_of_the_wrong_kind_is_an_access_fault() {
     // a register is reached at its start; one byte in is a fault (and with no handler, the end)
-    let mut c = li(30, dev(CON_OUT + 1));
+    let mut c = li(30, dev(KBD_STATUS + 1));
     c.push(ld(A0, 30, 0));
     c.push(jal(ZERO, 0));
     let r = run(&c, 1000);
@@ -104,7 +110,7 @@ fn the_keyboard_delivers_bytes_then_reports_end_of_input() {
     let beq_at = c.len();
     c.push(0); // beq a1, zero, -> after the key
     c.extend(load64(A1, dev(KBD_DATA)));
-    c.extend(li(31, dev(CON_OUT)));
+    c.extend(li(31, UART_BASE));
     c.push(sb(31, A1, 0));
     let jump_at = c.len();
     c.push(0); // jal zero, top
@@ -112,7 +118,7 @@ fn the_keyboard_delivers_bytes_then_reports_end_of_input() {
     c.push(i_type(0x13, A1, 7, A0, 2)); // andi a1, a0, 2
     let beq2_at = c.len();
     c.push(0); // beq a1, zero, top (not EOF yet)
-    c.extend(store64(dev(CON_OUT), b'!' as u64));
+    c.extend(store8(UART_BASE, b'!'));
     c.extend(finish(vec![]));
     c[beq_at] = beq(A1, ZERO, ((after - beq_at) * 4) as i32);
     c[jump_at] = jal(ZERO, -(((jump_at - top) * 4) as i32));
@@ -540,7 +546,7 @@ fn a_snapshot_resumes_where_it_left_off() {
     c.push(addi(A1, A1, 1));
     c.push(bne(A1, A0, -4));
     let _ = top;
-    c.extend(store64(dev(CON_DEC), 0));
+    c.extend(store8(UART_BASE, b'0'));
     c.extend(load64(T0, dev(RAM_SIZE)));
     c.push(addi(A2, ZERO, 0));
     c.extend(finish(vec![]));
@@ -562,7 +568,7 @@ fn a_snapshot_resumes_where_it_left_off() {
 
 #[test]
 fn an_elf_is_loaded_where_its_segments_say_and_started_at_its_entry() {
-    let code = bytes(&finish(store64(dev(CON_OUT), b'k' as u64)));
+    let code = bytes(&finish(store8(UART_BASE, b'k')));
     let image = elf(RAM_BASE + 0x1000, &code);
     let out = Buf::default();
     let mut cpu = Cpu::new(1 << 20, Box::new(Cursor::new(Vec::new())), Box::new(out.clone()));

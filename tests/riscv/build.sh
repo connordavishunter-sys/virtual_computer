@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build every test program in this directory twice: bin/NAME.elf for pebble and bin/NAME.qemu.elf
-# for QEMU's virt machine. Needs clang and lld. The results are committed, so the tests run
+# Build every test program in this directory into bin/NAME.elf, which runs on pebble and on QEMU's
+# virt machine alike. Needs clang and lld. The results are committed, so the tests run
 # without them.
 set -e
 cd "$(dirname "$0")"
@@ -10,5 +10,4 @@ for src in [a-z]*.c; do
     case "$src" in rt.c) continue ;; esac
     name="${src%.c}"
     clang $CFLAGS "$src" rt.c rt.S -o "bin/$name.elf"
-    clang $CFLAGS -DQEMU "$src" rt.c rt.S -o "bin/$name.qemu.elf"
 done

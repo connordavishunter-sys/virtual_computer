@@ -3,6 +3,7 @@
 use crate::audio::{Audio, Clock};
 use crate::disk::Storage;
 use crate::platform::*;
+use crate::uart::Uart;
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
@@ -35,11 +36,6 @@ fn mask(len: u64) -> u64 {
     } else {
         (1u64 << (8 * len)) - 1
     }
-}
-
-fn sign_extend(v: u64, len: u64) -> i64 {
-    let shift = 64 - 8 * (len.min(8) as u32);
-    ((v << shift) as i64) >> shift
 }
 
 /// Keyboard device. The input source is read on a background thread (started the first time
@@ -84,6 +80,17 @@ impl Keyboard {
                 }
             }
         }
+    }
+
+    /// Is a key waiting (as last polled)?
+    pub fn has_byte(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// Take the waiting key, if there is one.
+    pub fn take_byte(&mut self) -> Option<u8> {
+        self.poll();
+        self.next.take()
     }
 
     fn status(&mut self) -> u64 {
@@ -159,6 +166,7 @@ pub struct Bus {
     pub io_error: Option<String>,
     pub kbd: Keyboard,
     pub kbd_ctrl: u64,
+    pub uart: Uart,
     pub fb: FbRegs,
     disk: Option<Box<dyn Storage>>,
     pub disk_status: u64,
@@ -191,6 +199,7 @@ impl Bus {
             io_error: None,
             kbd: Keyboard::new(inp),
             kbd_ctrl: 0,
+            uart: Uart::default(),
             fb: FbRegs::default(),
             disk: None,
             disk_status: 0,
@@ -313,6 +322,9 @@ impl Bus {
         if self.pcm_irq_line() {
             l |= 1 << IRQ_PCM;
         }
+        if self.uart.irq_line(&self.kbd) {
+            l |= 1 << IRQ_UART;
+        }
         l
     }
 
@@ -331,7 +343,7 @@ impl Bus {
     /// (context 0), in `mip` positions.
     pub fn hw_mip(&mut self) -> u64 {
         self.poll_pit();
-        if self.kbd_ctrl & KBD_IRQ_EN != 0 {
+        if self.kbd_ctrl & KBD_IRQ_EN != 0 || self.uart.wants_input() {
             self.kbd.poll();
         }
         if self.pcm_ctrl & PCM_IRQ_EN != 0 {
@@ -400,6 +412,19 @@ impl Bus {
                 return Err(());
             }
             return Ok(self.plic_read(addr - PLIC_BASE) as u64);
+        }
+        if (UART_BASE..UART_BASE + UART_SIZE).contains(&addr) {
+            if len != 1 {
+                return Err(());
+            }
+            let off = addr - UART_BASE;
+            if off >= 8 {
+                return Ok(0);
+            }
+            return Ok(self.uart.read(off, &mut self.kbd, &mut self.out) as u64);
+        }
+        if (TEST_BASE..TEST_BASE + TEST_SIZE).contains(&addr) {
+            return if len == 4 { Ok(0) } else { Err(()) };
         }
         if (DEV_BASE..DEV_BASE + DEV_SIZE).contains(&addr) {
             let slot = addr - DEV_BASE;
@@ -473,18 +498,39 @@ impl Bus {
             self.plic_write(addr - PLIC_BASE, val as u32);
             return Ok(());
         }
+        if (UART_BASE..UART_BASE + UART_SIZE).contains(&addr) {
+            if len != 1 {
+                return Err(());
+            }
+            let off = addr - UART_BASE;
+            if off < 8 {
+                if let Err(e) = self.uart.write(off, val as u8, &mut self.kbd, &mut self.out) {
+                    self.io_error.get_or_insert(e.to_string());
+                }
+            }
+            return Ok(());
+        }
+        if (TEST_BASE..TEST_BASE + TEST_SIZE).contains(&addr) {
+            if len != 4 {
+                return Err(());
+            }
+            if addr == TEST_BASE {
+                // the power-off device: the code is in the top half
+                match val & 0xFFFF {
+                    TEST_PASS => self.halted = Some(0),
+                    TEST_FAIL => self.halted = Some(((val >> 16) as i32).max(1)),
+                    _ => {} // a reset request (TEST_RESET) is not supported: the machine does not reboot
+                }
+            }
+            return Ok(());
+        }
         if (DEV_BASE..DEV_BASE + DEV_SIZE).contains(&addr) {
             let slot = addr - DEV_BASE;
             if slot & 7 != 0 {
                 return Err(());
             }
             let v = val & mask(len);
-            let mut res = Ok(());
             match slot {
-                CON_OUT => res = self.out.write_all(&[v as u8]),
-                CON_DEC => res = write!(self.out, "{}", sign_extend(v, len)),
-                CON_UDEC => res = write!(self.out, "{v}"),
-                CON_HEX => res = write!(self.out, "{v:#x}"),
                 SYS_EXIT => self.halted = Some(v as i32),
                 FB_BASE => self.fb.base = v,
                 FB_WIDTH => self.fb.width = v,
@@ -504,9 +550,6 @@ impl Bus {
                     }
                 }
                 _ => {}
-            }
-            if let Err(e) = res {
-                self.io_error.get_or_insert(e.to_string());
             }
             return Ok(());
         }

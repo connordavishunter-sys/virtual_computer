@@ -5,9 +5,11 @@
 //! find what they expect:
 //!
 //! ```text
+//! 0x0010_0000  TEST      power-off (QEMU's sifive_test): the device OpenSBI shuts the machine down with
 //! 0x0200_0000  CLINT     software interrupt, timer (mtime, mtimecmp)
-//! 0x0c00_0000  PLIC      external interrupts: 1 = PIT, 2 = keyboard, 3 = sound stream
-//! 0x1100_0000  DEV       the pebble devices below (console, keyboard, PIT, disk, sound, display)
+//! 0x0c00_0000  PLIC      external interrupts: 1 = PIT, 2 = keyboard, 3 = sound stream, 10 = UART
+//! 0x1000_0000  UART      16550 serial console (the keyboard's input arrives here too)
+//! 0x1100_0000  DEV       the pebble devices below (keyboard, PIT, disk, sound, display)
 //! 0x8000_0000  RAM
 //! ```
 //!
@@ -43,19 +45,27 @@ pub const IRQ_KBD: u32 = 2;
 /// Raised while the sound stream is at or below its low-water mark (see `PCM_CTRL`).
 pub const IRQ_PCM: u32 = 3;
 
+/// Where the machine is powered off: see [`TEST_PASS`].
+pub const TEST_BASE: u64 = 0x10_0000;
+pub const TEST_SIZE: u64 = 0x1000;
+/// Write this (32 bits) to `TEST_BASE` to stop the machine with exit code 0.
+pub const TEST_PASS: u64 = 0x5555;
+/// Write this in the low half to stop with a failure; the high half is the exit code (at least 1).
+pub const TEST_FAIL: u64 = 0x3333;
+/// A request to reboot. It is accepted and ignored: Pebble does not reboot.
+pub const TEST_RESET: u64 = 0x7777;
+
+/// The serial console, a 16550 UART (see `uart.rs`): eight byte-wide registers.
+pub const UART_BASE: u64 = 0x1000_0000;
+pub const UART_SIZE: u64 = 0x100;
+/// PLIC source of the UART.
+pub const IRQ_UART: u32 = 10;
+
 pub const DEV_BASE: u64 = 0x1100_0000;
 pub const DEV_SIZE: u64 = 0x200;
 
 // ---- Devices (offsets from DEV_BASE) ----
 
-/// Write: print the low byte as a character.
-pub const CON_OUT: u64 = 0x90;
-/// Write: print the value as a signed decimal number.
-pub const CON_DEC: u64 = 0x98;
-/// Write: print the value as an unsigned decimal number.
-pub const CON_UDEC: u64 = 0xA0;
-/// Write: print the value as hex with a 0x prefix.
-pub const CON_HEX: u64 = 0xA8;
 /// Read: keyboard status, `KBD_READY` | `KBD_EOF`.
 pub const KBD_STATUS: u64 = 0xB0;
 /// Read: take the next key (0 if none is waiting; check `KBD_STATUS` first).

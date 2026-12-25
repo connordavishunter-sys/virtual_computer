@@ -37,15 +37,10 @@ void show(const char *name, u64 v) {
     putc('\n');
 }
 
-#ifdef QEMU
+// The same on pebble and on QEMU's virt machine: the UART, and the power-off device.
 volatile u64 con_addr = 0x10000000UL;
 volatile u64 halt_addr = 0x100000UL;
 volatile u32 halt_value = 0x5555;
-#else
-volatile u64 con_addr = 0x11000090UL;
-volatile u64 halt_addr = 0x110000C0UL;
-volatile u32 halt_value = 0;
-#endif
 
 void halt(void) {
     *(volatile u32 *)halt_addr = halt_value;

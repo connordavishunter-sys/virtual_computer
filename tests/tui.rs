@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use pebble::platform::{CON_OUT, DEV_BASE, KBD_DATA, KBD_STATUS, RAM_BASE};
+use pebble::platform::{DEV_BASE, KBD_DATA, KBD_STATUS, RAM_BASE, UART_BASE};
 use pebble::tui::app::{base64, key_bytes, Action, Focus, Hit, Modal, MENUS};
 use pebble::tui::console::Console;
 use pebble::tui::picker::{Outcome, Picker, Purpose};
@@ -40,18 +40,19 @@ fn tmp(name: &str) -> PathBuf {
 fn echo_program() -> Vec<u8> {
     bytes(&[
         lui(T0, (DEV_BASE >> 12) as u32),
+        lui(T2, (UART_BASE >> 12) as u32),
         addi(A0, ZERO, 'h' as i32),
-        sb(T0, A0, CON_OUT as i32),
+        sb(T2, A0, 0),
         addi(A0, ZERO, 'i' as i32),
-        sb(T0, A0, CON_OUT as i32),
+        sb(T2, A0, 0),
         addi(A0, ZERO, '\n' as i32),
-        sb(T0, A0, CON_OUT as i32),
+        sb(T2, A0, 0),
         // loop:
         lw(T1, T0, KBD_STATUS as i32),
         i_type(0x13, T1, 7, T1, 1), // andi t1, t1, 1
         beq(T1, ZERO, -8),
         ld(A0, T0, KBD_DATA as i32),
-        sb(T0, A0, CON_OUT as i32),
+        sb(T2, A0, 0),
         jal(ZERO, -20),
     ])
 }

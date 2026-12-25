@@ -1,5 +1,6 @@
 // Runtime for the bare-metal test programs. They run on pebble and on QEMU's virt machine, and
-// print the same transcript on both (build.sh builds each twice, with and without -DQEMU).
+// print the same transcript on both, from the same binary: both have the UART at 0x10000000 and
+// the power-off device at 0x100000.
 #ifndef RT_H
 #define RT_H
 
@@ -8,8 +9,8 @@ typedef unsigned int u32;
 typedef unsigned char u8;
 typedef unsigned short u16;
 
-// Where the console and the "stop the machine" register are differs between the two machines. They
-// are variables, not constants, so that the code (and so every address) is the same in both builds.
+// The console and the "stop the machine" register. They are variables, not constants, so that the
+// compiler emits the same loads for them everywhere.
 extern volatile u64 con_addr;
 extern volatile u64 halt_addr;
 extern volatile u32 halt_value;

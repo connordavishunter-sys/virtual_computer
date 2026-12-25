@@ -1,9 +1,10 @@
 # Pebble: a 64-bit RISC-V virtual computer
 
 Pebble emulates a RISC-V computer: **RV64IMAC** with Zicsr and Zifencei, machine, supervisor and user
-modes, **Sv39** paging, and the standard CLINT and PLIC. Around that sit Pebble's own small devices
-(console, keyboard, disk, framebuffer, sound, timer), which kept their registers from the first
-version of the project and moved to a window in the address space.
+modes, **Sv39** paging, and the standard CLINT and PLIC, a **16550 UART** for the console and a
+device tree, so that **OpenSBI** can boot a kernel on it. Around that sit Pebble's own small devices
+(keyboard, disk, framebuffer, sound, timer), which kept their registers from the first version of the
+project and moved to a window in the address space.
 
 It is meant to be small enough to read and exact enough to run real software: the CPU is checked
 against QEMU instruction by instruction (see "Testing").
@@ -14,6 +15,7 @@ cargo build --release
 ./target/release/pebble tui prog.elf --run                # the same, with a program loaded and running
 ./target/release/pebble run examples/riscv/hello.elf      # (build it first, see "Writing programs")
 ./target/release/pebble run prog.elf --trace              # every instruction and trap, to stderr
+./target/release/pebble boot kernel.elf --initrd rootfs.cpio --append "console=ttyS0"   # OpenSBI, then the kernel
 echo hello | ./target/release/pebble run echo.elf         # the keyboard reads stdin
 ./target/release/pebble run prog.elf --disk demo.img --disk-size 64K
 ./target/release/pebble run prog.elf --audio              # live sound (--volume 50, or --wav out.wav)
@@ -42,13 +44,40 @@ program that never installed a handler fails loudly instead of running off into 
 
 | Range | What |
 |---|---|
+| `0x0010_0000` | power-off device (`TEST_BASE`, the same as QEMU's `virt` test device): see below |
 | `0x0200_0000` | CLINT: `msip` +0, `mtimecmp` +0x4000, `mtime` +0xBFF8 |
-| `0x0C00_0000` | PLIC: source 1 = PIT, source 2 = keyboard, source 3 = sound stream. Contexts 0 (M) and 1 (S). Priority at 0, pending at 0x1000, enable at 0x2000 + 0x80 per context, threshold/claim at 0x200000 + 0x1000 per context |
+| `0x0C00_0000` | PLIC: source 1 = PIT, source 2 = keyboard, source 3 = sound stream, source 10 = UART. Contexts 0 (M) and 1 (S). Priority at 0, pending at 0x1000, enable at 0x2000 + 0x80 per context, threshold/claim at 0x200000 + 0x1000 per context |
+| `0x1000_0000` | the 16550 UART (`UART_BASE`, 0x100 bytes): see below |
 | `0x1100_0000` | the Pebble device window (`DEV_BASE`, 0x200 bytes) |
 | `0x8000_0000` | RAM |
 
-The same layout as QEMU's `virt` machine for the CLINT, PLIC and RAM, so software written for it finds
-them where it expects.
+The same layout as QEMU's `virt` machine for the power-off device, CLINT, PLIC, UART and RAM, so software
+written for it (OpenSBI, a kernel) finds them where it expects.
+
+### The serial console (16550 UART)
+
+The console is an `ns16550a` at `0x1000_0000` with byte-wide registers, `reg-shift` 0, interrupt 10 on the PLIC.
+Anything written to the transmit register is printed; received bytes come from the keyboard stream, the same one
+`KBD_STATUS` and `KBD_DATA` read (use one or the other).
+
+| Reg | Read | Write |
+|---|---|---|
+| 0 | RBR: the next received byte (0 if none); with DLAB, DLL | THR: print the byte; with DLAB, DLL |
+| 1 | IER (4 bits); with DLAB, DLM | the same: bit 0 = received data, bit 1 = transmitter empty |
+| 2 | IIR: `0x04` data to read, `0x02` transmitter empty (reading clears it), else `0x01`; `0xC0` added once FIFOs are on | FCR: bit 0 FIFOs on, bit 1 drops the waiting byte |
+| 3, 4, 7 | LCR (bit 7 = DLAB), MCR, scratch | the same |
+| 5 | LSR: `0x60`, plus bit 0 when a byte is waiting | |
+| 6 | MSR: `0xB0` (carrier, DSR and CTS present) | |
+
+The baud rate is not modelled (bytes are sent at once), and a transmit is never busy, so a driver never waits. Only
+byte accesses are allowed. The terminal interface shows the UART's output in its console pane and sends keys to it.
+
+### Power off
+
+A 32-bit write to `0x10_0000` stops the machine, as on QEMU's `virt`: `0x5555` is success (exit status 0),
+`0x3333` is failure (status 1, or the value in the upper 16 bits), and `0x7777` (reset) is ignored, since Pebble
+does not reboot. A kernel finds it as `syscon-poweroff` in the device tree; OpenSBI uses it for the SBI
+system-reset call. Bare-metal programs can still use `SYS_EXIT` below.
 
 ### The device window
 
@@ -59,8 +88,6 @@ authoritative description, including the command-block layouts, is in [src/platf
 
 | Offset | Register | |
 |---|---|---|
-| 0x90 | `CON_OUT` | write: print the low byte |
-| 0x98 / 0xA0 / 0xA8 | `CON_DEC` / `CON_UDEC` / `CON_HEX` | write: print as signed decimal, unsigned decimal, `0x` hex |
 | 0xB0 | `KBD_STATUS` | read: bit 0 a key is waiting, bit 1 input closed and drained |
 | 0xB8 | `KBD_DATA` | read: take the next key |
 | 0xC0 | `SYS_EXIT` | write: stop the machine; the value is the exit code |
@@ -145,6 +172,8 @@ pebble                          the terminal interface (when stdin and stdout ar
 pebble tui [PROG] [options]     the same with a program loaded; --ram, --disk, --disk-size, --steps-timer,
                                 --audio, --volume, --wav, --restore, and --run to start it at once
 pebble run PROG [options]       PROG is an ELF executable or a flat binary loaded at 0x80000000
+pebble boot KERNEL [options]    OpenSBI, then KERNEL in supervisor mode, with a device tree ("Booting a kernel")
+pebble dtb FILE [--ram SIZE]    write the device tree the machine gives its firmware
 pebble disasm PROG [--base A]   disassemble a flat binary
 pebble fs ...                   the file system on a disk image (below)
 ```
@@ -157,7 +186,7 @@ it, `--audio`, `--volume N`, `--wav FILE`, `--max-steps N`, `--steps-timer N`, `
 **Snapshots** hold the registers, CSRs, privilege mode, devices' registers and all of RAM, stored
 compactly (runs of zeros cost almost nothing). Pending keyboard input, what the console already
 printed, the contents of an attached disk and the sound device's queues and registers are not included. The format
-starts with `VCSNAP\0` and a version (now 3); snapshots from the old machine are not read.
+starts with `VCSNAP\0` and a version (now 4, which added the UART's registers); older snapshots are not read.
 
 ## Writing programs
 
@@ -171,7 +200,39 @@ clang --target=riscv64 -march=rv64imac -mabi=lp64 -nostdlib -static -fuse-ld=lld
 
 `link.ld` places the program at `0x8000_0000`. A C program needs a few lines of startup code to set up
 a stack (the machine starts with `sp` at the top of RAM) and a trap vector; `tests/riscv/rt.S`,
-`rt.c` and `rt.h` are a complete example with console helpers, trap handlers and S/U-mode entry.
+`rt.c` and `rt.h` are a complete example with UART output helpers, trap handlers and S/U-mode entry. To print,
+write bytes to the UART at `0x1000_0000`; to stop, write `0x5555` to `0x10_0000` (or a value to `SYS_EXIT`).
+
+## Booting a kernel
+
+`pebble boot` starts the machine the way a kernel expects. **OpenSBI** (the `fw_dynamic` build for its generic
+platform, which QEMU ships as `opensbi-riscv64-generic-fw_dynamic.bin`) runs in machine mode from the start of RAM,
+reads the **device tree** Pebble generates, sets up the timer, interrupts and memory protection, offers the
+supervisor binary interface (console, timer, system reset, hart states) and starts the kernel in supervisor mode.
+
+```
+pebble boot KERNEL [--initrd FILE] [--append "args"] [--firmware FILE] [--ram SIZE] [--disk FILE] [--audio] ...
+```
+
+- **KERNEL** is a RISC-V Linux `Image` (placed at its `text_offset`, normally `0x8020_0000`), an ELF file (placed
+  where its segments say, entered at its entry point), or any flat binary (at `0x8020_0000`).
+- **Firmware** is found at `--firmware FILE`, `$PEBBLE_FIRMWARE`, or the places QEMU and distributions install it
+  (`/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin`, `/usr/share/opensbi/...`). It is not part of this repository.
+- `--ram` defaults to 128M; `--append` is the kernel command line (default `console=ttyS0 earlycon`); the other
+  options are `run`'s. The console is the UART on stdin and stdout.
+- The loader puts the kernel at `0x8020_0000`, the initial RAM disk halfway up RAM, the device tree 2 MiB-aligned
+  near the top (with room after it, because OpenSBI adds to it), and OpenSBI's `fw_dynamic_info` block (next
+  address, next mode S) at the top. It starts the CPU at `0x8000_0000` with `a0` = 0, `a1` = the tree, `a2` = the
+  info block.
+- `pebble dtb out.dtb` writes the tree; `dtc -I dtb -O dts out.dtb` shows it. It describes the memory, one hart
+  (`rv64imac_zicsr_zifencei`, Sv39, 10 MHz timebase), the CLINT, the PLIC, the `ns16550a`, the power-off device and
+  the command line and initrd under `/chosen`. Pebble's own devices (disk, display, sound) are not in it: no kernel
+  has a driver for them yet.
+
+`tests/sbi/payload.c` is a small supervisor-mode program that shows what a kernel gets: it calls the SBI (version,
+extension probing, the debug console, a timer interrupt, shutdown), turns Sv39 paging on and takes page faults.
+Pebble and QEMU print the same thing for it. Build it with `tests/sbi/build.sh` and run
+`pebble boot tests/sbi/bin/payload.elf`.
 
 ## File system
 A small file system (VCFS version 2) on the disk, so programs and data have names and directories instead
@@ -219,7 +280,8 @@ pebble fs check demo.img [--fix]                          # exit 1 if anything i
   Compressed instructions are mixed in. `PEBBLE_DIFF_N=600` runs more, `PEBBLE_DIFF_SEED=n` replays one.
 - `tests/rv_system.rs`: bare-metal C programs in `tests/riscv/` (CSRs, traps and delegation,
   interrupts, Sv39 with every combination of PTE flags, superpages, `A`/`D` updates, `MPRV`) print a
-  transcript. It must match the checked-in `expected/*.out` and QEMU's output. The binaries are
+  transcript. It must match the checked-in `expected/*.out` and QEMU's output (the same binary runs on both: the
+  UART and the power-off device are where QEMU has them). The binaries are
   committed; `tests/riscv/build.sh` rebuilds them (needs clang and lld), and
   `PEBBLE_BLESS=1 cargo test --test rv_system` rewrites the expected files. Two of the programs are
   about the C extension: `c.c` (mixed 2- and 4-byte code, links, an instruction that straddles a page
@@ -235,8 +297,12 @@ draws it into a test buffer: the menus, the file picker, the settings, breakpoin
 at ten terminal sizes, random keys and clicks, and (where util-linux's `script` exists) the real program on a
 pseudo-terminal, checking that it takes the screen and the mouse and gives them back.
 
+`tests/boot.rs` covers the UART (every register, both interrupts through the PLIC, snapshots), the power-off device,
+the device tree (decompiled with `dtc` when it is installed), the boot loader, and a real boot: OpenSBI starting
+`tests/sbi/bin/payload.elf` and the program's transcript (skipped when no OpenSBI firmware is installed).
+
 The rest: `tests/rv_basic.rs` (instruction edge cases, the disassembler, the CLI), `tests/devices.rs`
-(console, keyboard, disk, sound, timer, PIT/PLIC interrupts, snapshots, ELF loading), `tests/audio.rs`
+(UART output, keyboard, disk, sound, timer, PIT/PLIC interrupts, snapshots, ELF loading), `tests/audio.rs`
 (the synthesizer, the mixer and the sound stream), `tests/alsa.rs` (the live output, on ALSA's silent `null` device, skipped without
 `libasound`), `tests/vcfs2.rs` and `tests/vcfs2_cli.rs` (the file system).
 
@@ -247,7 +313,9 @@ debugger and TUI (the new terminal interface above replaces its debugger), a mon
 assembly, are kept in [legacy/](legacy/) (with their old README and tests) and are **not built**. The
 devices kept their registers so that these can be ported. Next steps, roughly in order:
 
-1. A small **SBI** (or OpenSBI) and a device tree, which is what a kernel expects from firmware.
-2. A **16550 UART** (or a Linux driver for the console register), and drivers for the disk and timer.
+1. **Booting Linux.** The firmware, device tree and UART are in place; what is left is trying a kernel and fixing what
+   it finds (no kernel image is bundled).
+2. Describing the disk, display and sound in the device tree, with drivers for them (a virtio-style disk would let
+   Linux use `--disk` without a custom driver).
 3. A RISC-V assembler and the monitor and Forth ported to it; the guest file-system library.
-4. Booting Linux (nommu first, then with Sv39).
+4. Boot mode in the terminal interface (today it is `pebble boot` on the command line).

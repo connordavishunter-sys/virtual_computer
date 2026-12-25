@@ -332,8 +332,7 @@ impl Target {
     /// Code that prints the low byte of `byte_reg`. Clobbers t6 (x31).
     pub fn putc(self, byte_reg: u32) -> Vec<u32> {
         let (base, off) = match self {
-            Target::Pebble => (DEV_BASE + CON_OUT, 0),
-            Target::Qemu => (0x1000_0000, 0),
+            Target::Pebble | Target::Qemu => (UART_BASE, 0),
         };
         let mut v = li(31, base);
         v.push(sb(31, byte_reg, off));

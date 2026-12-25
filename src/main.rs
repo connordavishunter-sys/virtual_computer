@@ -10,6 +10,8 @@ USAGE:
   pebble                                   open the terminal interface (menus, mouse, debugger)
   pebble tui [prog.bin|prog.elf] [options] the same, with a program loaded
   pebble run <prog.bin|prog.elf> [options] run a program in this terminal, no interface
+  pebble boot <kernel> [options]           boot a kernel under OpenSBI, with a device tree (see BOOT below)
+  pebble dtb <file> [--ram SIZE] [--append ARGS]   write the machine's device tree (dtc -I dtb -O dts shows it)
   pebble disasm <prog.bin> [--base ADDR]   (default base 0x80000000)
   pebble fs <command> <image> ...   files and directories on a disk image (see FS below)
 
@@ -22,6 +24,12 @@ loads a program, File > Attach disk picks a disk image, File > Settings configur
 menu and dialog works with the mouse or the keyboard (F10 opens the menus, F1 lists the keys). Settings
 are kept in ~/.config/pebble/config (or $PEBBLE_CONFIG). `tui` accepts --ram, --disk, --disk-size,
 --steps-timer, --audio, --volume, --wav and --restore, and starts the program paused unless --run is given.
+
+BOOT: `boot` starts OpenSBI (found where QEMU installs it, or --firmware FILE or $PEBBLE_FIRMWARE) in
+machine mode at the start of RAM, with a device tree, and OpenSBI starts the kernel in supervisor mode.
+The kernel is a RISC-V Linux Image, an ELF file, or any flat binary (loaded at 0x80200000). Options:
+--initrd FILE, --append ARGS (the kernel command line; default is console=ttyS0 earlycon),
+--firmware FILE, and the run options below; --ram defaults to 128M. The console is the 16550 UART, on stdin and stdout.
 
 RUN OPTIONS:
   --ram SIZE         RAM size, e.g. 64K, 16M, 1G (default 16M)
@@ -85,7 +93,9 @@ fn real_main() -> Result<i32, String> {
     match args.first().map(String::as_str) {
         None if pebble::term::stdin_is_tty() && io::IsTerminal::is_terminal(&io::stdout()) => cmd_tui(&[]),
         Some("tui") => cmd_tui(&args[1..]),
-        Some("run") => cmd_run(&args[1..]),
+        Some("run") => cmd_run(&args[1..], false),
+        Some("boot") => cmd_run(&args[1..], true),
+        Some("dtb") => cmd_dtb(&args[1..]),
         Some("fs") => cmd_fs(&args[1..]),
         Some("disasm") => cmd_disasm(&args[1..]),
         Some("-h") | Some("--help") | Some("help") | None => {
@@ -437,6 +447,11 @@ fn cmd_tui(args: &[String]) -> Result<i32, String> {
 // ---------------------------------------------------------------- run
 
 struct RunOpts {
+    /// `boot`: start OpenSBI and a kernel instead of running a program on the bare machine.
+    boot: bool,
+    initrd: Option<String>,
+    append: Option<String>,
+    firmware: Option<String>,
     file: String,
     ram: usize,
     trace: bool,
@@ -452,10 +467,14 @@ struct RunOpts {
     audio: pebble::audio::AudioOpts,
 }
 
-fn parse_run(args: &[String]) -> Result<RunOpts, String> {
+fn parse_run(args: &[String], boot: bool) -> Result<RunOpts, String> {
     let mut o = RunOpts {
+        boot,
+        initrd: None,
+        append: None,
+        firmware: None,
         file: String::new(),
-        ram: 16 << 20,
+        ram: if boot { 128 << 20 } else { 16 << 20 },
         trace: false,
         max_steps: None,
         steps_timer: None,
@@ -475,6 +494,9 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
                 o.ram = parse_size(it.next().ok_or("--ram needs a size")?)?;
                 o.ram_set = true;
             }
+            "--initrd" if boot => o.initrd = Some(it.next().ok_or("--initrd needs a file")?.clone()),
+            "--append" if boot => o.append = Some(it.next().ok_or("--append needs the kernel arguments")?.clone()),
+            "--firmware" if boot => o.firmware = Some(it.next().ok_or("--firmware needs a file")?.clone()),
             "--restore" => o.restore = Some(it.next().ok_or("--restore needs a file")?.clone()),
             "--save" => o.save = Some(it.next().ok_or("--save needs a file")?.clone()),
             "--trace" | "-t" => o.trace = true,
@@ -517,12 +539,31 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
         }
     }
     if o.file.is_empty() {
-        return Err("run needs a program file".to_string());
+        return Err(if boot { "boot needs a kernel file" } else { "run needs a program file" }.to_string());
     }
     if o.disk_size.is_some() && o.disk.is_none() {
         return Err("--disk-size needs --disk FILE".to_string());
     }
     Ok(o)
+}
+
+/// `pebble dtb FILE`: write the device tree the machine gives its firmware.
+fn cmd_dtb(args: &[String]) -> Result<i32, String> {
+    let (mut out, mut ram, mut append) = (None, 128u64 << 20, String::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--ram" => ram = parse_size(it.next().ok_or("--ram needs a size")?)? as u64,
+            "--append" => append = it.next().ok_or("--append needs the kernel arguments")?.clone(),
+            s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
+            _ => out = Some(a.clone()),
+        }
+    }
+    let out = out.ok_or("dtb needs an output file")?;
+    let blob = pebble::fdt::machine_dtb(&pebble::fdt::DtbConfig { ram, bootargs: append, initrd: None });
+    std::fs::write(&out, &blob).map_err(|e| format!("{out}: {e}"))?;
+    eprintln!("{} bytes written to {out}", blob.len());
+    Ok(0)
 }
 
 fn print_regs(cpu: &Cpu) {
@@ -534,8 +575,8 @@ fn print_regs(cpu: &Cpu) {
     eprintln!("  pc {:016x}  prv {}  steps {}", cpu.pc, ["U", "S", "?", "M"][cpu.prv as usize & 3], cpu.steps);
 }
 
-fn cmd_run(args: &[String]) -> Result<i32, String> {
-    let mut o = parse_run(args)?;
+fn cmd_run(args: &[String], boot: bool) -> Result<i32, String> {
+    let mut o = parse_run(args, boot)?;
     let program = std::fs::read(&o.file).map_err(|e| format!("{}: {e}", o.file))?;
     let snapshot = match &o.restore {
         Some(path) => {
@@ -554,7 +595,20 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         None => Box::new(io::stdin()),
     };
     let mut cpu = Cpu::new(o.ram, keyboard, Box::new(io::stdout()));
-    if pebble::elf::is_elf(&program) {
+    if o.boot {
+        let fw_path = match &o.firmware {
+            Some(p) => std::path::PathBuf::from(p),
+            None => pebble::boot::find_firmware().ok_or(pebble::boot::NO_FIRMWARE)?,
+        };
+        let firmware = std::fs::read(&fw_path).map_err(|e| format!("{}: {e}", fw_path.display()))?;
+        let initrd = match &o.initrd {
+            Some(p) => Some(std::fs::read(p).map_err(|e| format!("{p}: {e}"))?),
+            None => None,
+        };
+        let append = o.append.clone().unwrap_or_else(|| "console=ttyS0 earlycon".to_string());
+        let image = pebble::boot::BootImage { firmware: &firmware, kernel: &program, initrd: initrd.as_deref(), bootargs: &append };
+        pebble::boot::load(&mut cpu, &image).map_err(|e| format!("{}: {e}", o.file))?;
+    } else if pebble::elf::is_elf(&program) {
         cpu.load_elf(&program).map_err(|e| format!("{}: {e}", o.file))?;
     } else {
         cpu.load_image(&program)?;

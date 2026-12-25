@@ -147,7 +147,7 @@ fn tmp(name: &str) -> std::path::PathBuf {
 
 #[test]
 fn the_run_command_runs_flat_binaries_and_elf_files() {
-    let mut code = li(T0, DEV_BASE + CON_OUT);
+    let mut code = li(T0, UART_BASE);
     code.push(addi(T1, ZERO, b'o' as i32));
     code.push(sb(T0, T1, 0));
     code.push(addi(T1, ZERO, b'k' as i32));

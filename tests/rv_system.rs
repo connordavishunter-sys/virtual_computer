@@ -84,7 +84,7 @@ fn transcripts_match_qemu() {
         return;
     }
     for name in PROGRAMS {
-        let elf = std::fs::read(dir().join(format!("bin/{name}.qemu.elf"))).unwrap();
+        let elf = std::fs::read(dir().join(format!("bin/{name}.elf"))).unwrap();
         let theirs = String::from_utf8(run_qemu(&elf, name).unwrap()).unwrap();
         let (a, b) = (filtered(&mine(name)), filtered(&theirs));
         if a != b {

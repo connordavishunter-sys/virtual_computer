@@ -13,8 +13,7 @@ typedef short s16;
 
 #define DEV 0x11000000UL
 #define REG(off) (*(volatile u64 *)(DEV + (off)))
-#define CON_OUT 0x90
-#define CON_UDEC 0xA0
+#define UART 0x10000000UL /* the serial console: write a byte to print it */
 #define SYS_EXIT 0xC0
 #define AUDIO_CMD 0xF8
 #define TIME_MS 0x110
@@ -45,7 +44,14 @@ char stack[8192] __attribute__((aligned(16)));
 __asm__(".section .text.init\n.globl _start\n_start:\n  la sp, stack+8192\n  call main\n1: j 1b\n");
 
 static void print(const char *s) {
-    while (*s) *(volatile char *)(DEV + CON_OUT) = *s++;
+    while (*s) *(volatile char *)UART = *s++;
+}
+
+static void print_dec(u64 v) {
+    char digits[20];
+    int n = 0;
+    do digits[n++] = '0' + v % 10; while (v /= 10);
+    while (n) *(volatile char *)UART = digits[--n];
 }
 
 static u32 pitch_hz(void) {
@@ -112,7 +118,7 @@ int main(void) {
     stream(0, 0);
     while (blk.queued > 0) stream(0, 0); // let the rest play out
     print("underruns: ");
-    REG(CON_UDEC) = blk.underruns; // 0 when the handler kept up
+    print_dec(blk.underruns); // 0 when the handler kept up
     print("\n");
     REG(SYS_EXIT) = 0;
     for (;;) {}

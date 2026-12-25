@@ -880,7 +880,7 @@ impl Cpu {
             if self.mip() & self.mie != 0 || self.bus.wake.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let kbd_on = self.bus.kbd_ctrl & KBD_IRQ_EN != 0;
+            let kbd_on = self.bus.kbd_ctrl & KBD_IRQ_EN != 0 || self.bus.uart.wants_input();
             let timer_src = self.mie & MIP_MTIP != 0 && self.bus.mtimecmp != u64::MAX;
             let pcm_on = self.bus.pcm_wakes_wfi();
             let dev_src = self.mie & (MIP_SEIP | MIP_MEIP) != 0 && (self.bus.pit_next.is_some() || kbd_on || pcm_on);
@@ -1335,7 +1335,7 @@ pub struct Framebuffer<'a> {
 
 /// The first seven bytes of a snapshot; the eighth is the format version.
 const SNAP_MAGIC: &[u8; 7] = b"VCSNAP\0";
-const SNAP_VERSION: u8 = 3;
+const SNAP_VERSION: u8 = 4;
 
 struct Reader<'a>(&'a [u8]);
 
@@ -1412,6 +1412,7 @@ impl Cpu {
         put(remaining.is_some() as u64);
         put(remaining.unwrap_or(0));
         put(b.kbd_ctrl);
+        b.uart.to_words().iter().for_each(|w| put(*w));
         for v in [b.fb.base, b.fb.width, b.fb.height, b.fb.ctrl, b.disk_status] {
             put(v);
         }
@@ -1468,6 +1469,10 @@ impl Cpu {
         let (pit_period, pit_pending) = (r.u64()?, r.u64()? != 0);
         let (has_next, next) = (r.u64()?, r.u64()?);
         let kbd_ctrl = r.u64()?;
+        let mut uart = [0u64; 8];
+        for x in uart.iter_mut() {
+            *x = r.u64()?;
+        }
         let mut fbv = [0u64; 5];
         for x in fbv.iter_mut() {
             *x = r.u64()?;
@@ -1537,6 +1542,7 @@ impl Cpu {
         b.pit_pending = pit_pending;
         b.pit_next = (has_next != 0).then(|| std::time::Instant::now() + Duration::from_millis(next));
         b.kbd_ctrl = kbd_ctrl;
+        b.uart = crate::uart::Uart::from_words(uart);
         b.fb = crate::bus::FbRegs { base: fbv[0], width: fbv[1], height: fbv[2], ctrl: fbv[3] };
         b.disk_status = fbv[4];
         b.steps = self.steps;
