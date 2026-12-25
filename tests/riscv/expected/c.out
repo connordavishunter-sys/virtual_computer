@@ -1,0 +1,14 @@
+4-byte instruction at offset 2: 0x69
+mixed sequence: 0xd
+jalr to an odd address: 0x2d
+link of a 4-byte jal at offset 2: 0x6
+link of c.jalr: 0x4
+RAM end: faults: 0x1
+RAM end: cause: 0x1
+RAM end: epc offset: 0x0
+RAM end: tval offset: 0x2
+straddle case 0: result: 0xf
+straddle case 1: cause 0xc tval 0x40001000 epc 0x40000ffe
+straddle case 2: cause 0xc tval 0x40000ffe epc 0x40000ffe
+straddle case 3: cause 0xc tval 0x40001000 epc 0x40000ffe
+straddle case 4: result: 0xf

@@ -2,7 +2,7 @@
 MIE clear: handled: 0x0
 mip.MSIP: 0x1
 MIE set: [0x3]
-trap: cause 0x8000000000000003 epc 0x80000418 tval 0x0 status 0xa00001880
+trap: cause 0x8000000000000003 epc 0x800004f0 tval 0x0 status 0xa00001880
 mstatus (MIE, MPIE, MPP): 0x88
 mip.MSIP after: 0x0
 -- machine timer interrupt
@@ -30,7 +30,7 @@ sip still pending: 0x2
 S-mode sees interrupt: 0x2
 S-mode run returns: 0x0
 delegated SSI: [0x3 0x1]
-S trap: cause 0x8000000000000001 epc 0x80000dc0 tval 0x0 status 0x200000120
+S trap: cause 0x8000000000000001 epc 0x80000e98 tval 0x0 status 0x200000120
 sstatus (SPP, SIE, SPIE): 0x22
 mip.SSIP after: 0x0
 -- interrupts from U-mode with SIE clear

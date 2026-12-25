@@ -1,4 +1,4 @@
-//! The CPU: a 64-bit RISC-V hart (RV64IMA, Zicsr, Zifencei) with machine, supervisor and user
+//! The CPU: a 64-bit RISC-V hart (RV64IMAC, Zicsr, Zifencei) with machine, supervisor and user
 //! modes and Sv39 paging, wired to the [`Bus`].
 //!
 //! It resets in machine mode at [`RAM_BASE`] with `a0` = hart id (0), `a1` = 0 and `sp` at the
@@ -9,7 +9,9 @@
 //! * PMP registers exist and read back what was written, but nothing is enforced.
 //! * The page-table walker sets accessed and dirty bits itself, and the TLB is flushed whenever
 //!   `satp` is written or `sfence.vma` runs (address-space ids are not used to keep entries).
-//! * There is no floating point and no compressed instructions.
+//! * There is no floating point. Compressed instructions are expanded to 32-bit ones by
+//!   [`crate::rvc`] after the fetch; an instruction may start on any 2-byte boundary, so the
+//!   instruction-address-misaligned exception cannot happen.
 
 use crate::bus::{Bus, Timebase};
 use crate::disk::Storage;
@@ -96,7 +98,7 @@ const PTE_U: u64 = 16;
 const PTE_A: u64 = 64;
 const PTE_D: u64 = 128;
 
-const MISA: u64 = (2 << 62) | 1 | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20);
+const MISA: u64 = (2 << 62) | 1 | (1 << 2) | (1 << 8) | (1 << 12) | (1 << 18) | (1 << 20);
 
 /// The hardware is polled (host clock, devices) once per this many steps. Power of two.
 const POLL_INTERVAL: u64 = 1024;
@@ -586,17 +588,30 @@ impl Cpu {
         r
     }
 
-    fn fetch(&mut self) -> Result<u32, Exc> {
+    /// Read the halfword of RAM at virtual address `addr` as an instruction fetch.
+    fn fetch16(&mut self, addr: u64) -> Result<u16, Exc> {
+        let pa = self.translate(addr, Access::Fetch)?;
+        let off = pa.wrapping_sub(RAM_BASE);
+        match self.bus.ram.get(off as usize..off.wrapping_add(2) as usize) {
+            Some(b) if off < self.bus.ram.len() as u64 => Ok(u16::from_le_bytes(b.try_into().unwrap())),
+            _ => Err(exc(EXC_INST_ACCESS, addr)),
+        }
+    }
+
+    /// The instruction at `pc` as it is encoded (a compressed one in the low 16 bits) and its
+    /// length in bytes. An instruction may straddle a page boundary; each half is translated and
+    /// checked on its own, and a fault in the second reports the address of that half.
+    fn fetch(&mut self) -> Result<(u32, u64), Exc> {
         let pc = self.pc;
-        if pc & 3 != 0 {
+        if pc & 1 != 0 {
             return Err(exc(EXC_INST_MISALIGNED, pc));
         }
-        let pa = self.translate(pc, Access::Fetch)?;
-        let off = pa.wrapping_sub(RAM_BASE);
-        match self.bus.ram.get(off as usize..off.wrapping_add(4) as usize) {
-            Some(b) if off < self.bus.ram.len() as u64 => Ok(u32::from_le_bytes(b.try_into().unwrap())),
-            _ => Err(exc(EXC_INST_ACCESS, pc)),
+        let lo = self.fetch16(pc)?;
+        if !crate::rvc::is_wide(lo) {
+            return Ok((lo as u32, 2));
         }
+        let hi = self.fetch16(pc.wrapping_add(2))?;
+        Ok((lo as u32 | (hi as u32) << 16, 4))
     }
 
     // ---------------------------------------------------------------- CSRs
@@ -663,7 +678,7 @@ impl Cpu {
             0x106 => self.scounteren = v & 7,
             0x10A => {}
             0x140 => self.sscratch = v,
-            0x141 => self.sepc = v & !3,
+            0x141 => self.sepc = v & !1,
             0x142 => self.scause = v,
             0x143 => self.stval = v,
             0x144 => self.mip_sw = (self.mip_sw & !(self.mideleg & MIP_SSIP)) | (v & self.mideleg & MIP_SSIP),
@@ -690,7 +705,7 @@ impl Cpu {
             0x30A => {}
             0x320 => self.mcountinhibit = v & 5,
             0x340 => self.mscratch = v,
-            0x341 => self.mepc = v & !3,
+            0x341 => self.mepc = v & !1,
             0x342 => self.mcause = v,
             0x343 => self.mtval = v,
             0x344 => self.mip_sw = v & MIP_S_BITS,
@@ -894,11 +909,16 @@ impl Cpu {
             return Ok(Step::Trapped { pc, cause, tval: 0 });
         }
         let pc = self.pc;
-        let inst = match self.fetch() {
+        let (inst, len) = match self.fetch() {
             Ok(i) => i,
             Err(e) => return self.trap(e),
         };
-        match self.exec(inst) {
+        let wide = if len == 4 { Some(inst) } else { crate::rvc::expand(inst as u16) };
+        let result = match wide {
+            Some(w) => self.exec(w, inst, len),
+            None => Err(illegal(inst).into()),
+        };
+        match result {
             Ok(()) => {
                 self.instret += 1;
                 match self.bus.halted {
@@ -929,9 +949,11 @@ impl Cpu {
         }
     }
 
-    fn exec(&mut self, inst: u32) -> Result<(), Outcome> {
+    /// Execute `inst`, a 32-bit instruction; `raw` is how it was encoded (a halfword if it was
+    /// compressed) and `len` how long that is. A trap reports `raw`.
+    fn exec(&mut self, inst: u32, raw: u32, len: u64) -> Result<(), Outcome> {
         let pc = self.pc;
-        let mut next = pc.wrapping_add(4);
+        let mut next = pc.wrapping_add(len);
         let rd = (inst >> 7) & 31;
         let f3 = (inst >> 12) & 7;
         let rs1 = (inst >> 15) & 31;
@@ -949,7 +971,7 @@ impl Cpu {
                     | (((inst >> 20) & 1) as u64) << 11
                     | (((inst >> 21) & 0x3FF) as u64) << 1;
                 let target = pc.wrapping_add(imm);
-                if target & 3 != 0 {
+                if target & 1 != 0 {
                     return Err(exc(EXC_INST_MISALIGNED, target).into());
                 }
                 self.set_reg(rd, next);
@@ -957,7 +979,7 @@ impl Cpu {
             }
             0x67 if f3 == 0 => {
                 let target = a.wrapping_add(imm_i) & !1;
-                if target & 3 != 0 {
+                if target & 1 != 0 {
                     return Err(exc(EXC_INST_MISALIGNED, target).into());
                 }
                 self.set_reg(rd, next);
@@ -971,7 +993,7 @@ impl Cpu {
                     5 => (a as i64) >= (b as i64),
                     6 => a < b,
                     7 => a >= b,
-                    _ => return Err(illegal(inst).into()),
+                    _ => return Err(illegal(raw).into()),
                 };
                 if taken {
                     let imm = (((inst as i32) >> 31) as i64 as u64) << 12
@@ -979,7 +1001,7 @@ impl Cpu {
                         | (((inst >> 25) & 0x3F) as u64) << 5
                         | (((inst >> 8) & 0xF) as u64) << 1;
                     let target = pc.wrapping_add(imm);
-                    if target & 3 != 0 {
+                    if target & 1 != 0 {
                         return Err(exc(EXC_INST_MISALIGNED, target).into());
                     }
                     next = target;
@@ -995,7 +1017,7 @@ impl Cpu {
                     4 => self.load_mem(addr, 1)?,
                     5 => self.load_mem(addr, 2)?,
                     6 => self.load_mem(addr, 4)?,
-                    _ => return Err(illegal(inst).into()),
+                    _ => return Err(illegal(raw).into()),
                 };
                 self.set_reg(rd, v);
             }
@@ -1004,7 +1026,7 @@ impl Cpu {
                 let addr = a.wrapping_add(imm);
                 match f3 {
                     0..=3 => self.store_mem(addr, 1 << f3, b)?,
-                    _ => return Err(illegal(inst).into()),
+                    _ => return Err(illegal(raw).into()),
                 }
             }
             0x13 => {
@@ -1019,7 +1041,7 @@ impl Cpu {
                     5 if inst >> 26 == 0x10 => ((a as i64) >> sh) as u64,
                     6 => a | imm_i,
                     7 => a & imm_i,
-                    _ => return Err(illegal(inst).into()),
+                    _ => return Err(illegal(raw).into()),
                 };
                 self.set_reg(rd, v);
             }
@@ -1030,7 +1052,7 @@ impl Cpu {
                     1 if f7 == 0 => ((a as u32) << sh) as i32,
                     5 if f7 == 0 => ((a as u32) >> sh) as i32,
                     5 if f7 == 0x20 => (a as i32) >> sh,
-                    _ => return Err(illegal(inst).into()),
+                    _ => return Err(illegal(raw).into()),
                 };
                 self.set_reg(rd, v as i64 as u64);
             }
@@ -1066,7 +1088,7 @@ impl Cpu {
                         }
                     }
                     (1, 7) => a.checked_rem(b).unwrap_or(a),
-                    _ => return Err(illegal(inst).into()),
+                    _ => return Err(illegal(raw).into()),
                 };
                 self.set_reg(rd, v);
             }
@@ -1095,18 +1117,18 @@ impl Cpu {
                         }
                     }
                     (1, 7) => ((a as u32).checked_rem(b as u32).unwrap_or(a as u32)) as i32,
-                    _ => return Err(illegal(inst).into()),
+                    _ => return Err(illegal(raw).into()),
                 };
                 self.set_reg(rd, v as i64 as u64);
             }
             0x0F => match f3 {
                 0 => {} // fence
                 1 => {} // fence.i: instruction fetches always see memory
-                _ => return Err(illegal(inst).into()),
+                _ => return Err(illegal(raw).into()),
             },
             0x2F => self.amo(inst, rd, f3, rs1, rs2, a, b)?,
             0x73 => return self.system(inst, rd, f3, rs1, rs2, f7, a),
-            _ => return Err(illegal(inst).into()),
+            _ => return Err(illegal(raw).into()),
         }
         self.pc = next;
         Ok(())

@@ -1,6 +1,6 @@
 //! The machine's memory map and its devices' registers.
 //!
-//! The CPU is RISC-V (RV64IMA, machine, supervisor and user modes, Sv39 paging). The memory map
+//! The CPU is RISC-V (RV64IMAC, machine, supervisor and user modes, Sv39 paging). The memory map
 //! follows QEMU's `virt` machine where there is a counterpart, so standard firmware and kernels
 //! find what they expect:
 //!

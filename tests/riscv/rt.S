@@ -142,6 +142,63 @@ enter:
     la   sp, lower_stack_top
     mret
 
+# void run_case(u64 *regs, u64 pc): load x1..x31 from regs and jump to pc in machine mode. The
+# trap that ends the case must send the hart to leave_point (see cexh.c).
+    .globl run_case
+run_case:
+    addi sp, sp, -112
+    sd   ra, 0(sp)
+    sd   s0, 8(sp)
+    sd   s1, 16(sp)
+    sd   s2, 24(sp)
+    sd   s3, 32(sp)
+    sd   s4, 40(sp)
+    sd   s5, 48(sp)
+    sd   s6, 56(sp)
+    sd   s7, 64(sp)
+    sd   s8, 72(sp)
+    sd   s9, 80(sp)
+    sd   s10, 88(sp)
+    sd   s11, 96(sp)
+    la   t0, saved_sp
+    sd   sp, 0(t0)
+    csrw mepc, a1
+    li   t0, 0x1880                 # MPP = M, MPIE: interrupts on once the case starts
+    csrs mstatus, t0
+    mv   x31, a0
+    ld   x1, 8(x31)
+    ld   x2, 16(x31)
+    ld   x3, 24(x31)
+    ld   x4, 32(x31)
+    ld   x5, 40(x31)
+    ld   x6, 48(x31)
+    ld   x7, 56(x31)
+    ld   x8, 64(x31)
+    ld   x9, 72(x31)
+    ld   x10, 80(x31)
+    ld   x11, 88(x31)
+    ld   x12, 96(x31)
+    ld   x13, 104(x31)
+    ld   x14, 112(x31)
+    ld   x15, 120(x31)
+    ld   x16, 128(x31)
+    ld   x17, 136(x31)
+    ld   x18, 144(x31)
+    ld   x19, 152(x31)
+    ld   x20, 160(x31)
+    ld   x21, 168(x31)
+    ld   x22, 176(x31)
+    ld   x23, 184(x31)
+    ld   x24, 192(x31)
+    ld   x25, 200(x31)
+    ld   x26, 208(x31)
+    ld   x27, 216(x31)
+    ld   x28, 224(x31)
+    ld   x29, 232(x31)
+    ld   x30, 240(x31)
+    ld   x31, 248(x31)
+    mret
+
     .globl leave_point
 leave_point:
     la   t0, saved_sp

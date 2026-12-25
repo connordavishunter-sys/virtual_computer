@@ -1,4 +1,4 @@
-//! A disassembler for the instructions the CPU runs (RV64IMA, Zicsr and the privileged ones).
+//! A disassembler for the instructions the CPU runs (RV64IMAC, Zicsr and the privileged ones).
 
 pub const REG_NAMES: [&str; 32] = [
     "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2",
@@ -48,8 +48,25 @@ pub fn csr_name(addr: u32) -> String {
     .to_string()
 }
 
-/// One instruction as text. `pc` is only used to show branch and jump targets.
+/// Length in bytes of the instruction whose first halfword is `half`.
+pub fn inst_len(half: u16) -> usize {
+    if crate::rvc::is_wide(half) {
+        4
+    } else {
+        2
+    }
+}
+
+/// One instruction as text. `pc` is only used to show branch and jump targets. A compressed
+/// instruction (anything whose low two bits are not both set, in the low 16 bits of `inst`) is
+/// shown as the 32-bit instruction it stands for.
 pub fn disassemble(inst: u32, pc: u64) -> String {
+    if !crate::rvc::is_wide(inst as u16) {
+        return match crate::rvc::expand(inst as u16) {
+            Some(w) => disassemble(w, pc),
+            None => format!(".short {:#06x}", inst & 0xFFFF),
+        };
+    }
     let r = |n: u32| reg_name(n as usize);
     let rd = (inst >> 7) & 31;
     let f3 = (inst >> 12) & 7;

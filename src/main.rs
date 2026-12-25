@@ -4,7 +4,7 @@ use vcomp::disasm::{disassemble, reg_name};
 use vcomp::disk::FileDisk;
 
 const USAGE: &str = "\
-vcomp - a simple 64-bit virtual computer (RISC-V RV64IMA, Sv39)
+vcomp - a simple 64-bit virtual computer (RISC-V RV64IMAC, Sv39)
 
 USAGE:
   vcomp run <prog.bin|prog.elf> [options]
@@ -118,6 +118,15 @@ fn parse_size(s: &str) -> Result<usize, String> {
 
 // ---------------------------------------------------------------- disasm
 
+/// An instruction in hex: four digits if it is compressed, eight if not.
+fn hex_inst(inst: u32) -> String {
+    if inst & 3 == 3 {
+        format!("{inst:08x}")
+    } else {
+        format!("{:04x}    ", inst & 0xFFFF)
+    }
+}
+
 fn cmd_disasm(args: &[String]) -> Result<i32, String> {
     let (mut input, mut base) = (None, vcomp::platform::RAM_BASE);
     let mut it = args.iter();
@@ -130,11 +139,16 @@ fn cmd_disasm(args: &[String]) -> Result<i32, String> {
     }
     let input = input.ok_or("disasm needs an input file")?;
     let bytes = std::fs::read(&input).map_err(|e| format!("{input}: {e}"))?;
-    for (i, w) in bytes.chunks(4).enumerate() {
+    let mut at = 0;
+    while at < bytes.len() {
+        let half = u16::from_le_bytes([bytes[at], *bytes.get(at + 1).unwrap_or(&0)]);
+        let len = vcomp::disasm::inst_len(half);
         let mut buf = [0u8; 4];
-        buf[..w.len()].copy_from_slice(w);
-        let (pc, inst) = (base + 4 * i as u64, u32::from_le_bytes(buf));
-        println!("{pc:08x}: {inst:08x}  {}", disassemble(inst, pc));
+        let n = len.min(bytes.len() - at);
+        buf[..n].copy_from_slice(&bytes[at..at + n]);
+        let (pc, inst) = (base + at as u64, u32::from_le_bytes(buf));
+        println!("{pc:08x}: {}  {}", hex_inst(inst), disassemble(inst, pc));
+        at += len;
     }
     Ok(0)
 }
@@ -528,7 +542,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
             Ok(Step::Halted(code)) => break code,
             Ok(Step::Executed { pc, inst }) => {
                 if o.trace {
-                    eprintln!("{pc:08x}: {inst:08x}  {}", disassemble(inst, pc));
+                    eprintln!("{pc:08x}: {}  {}", hex_inst(inst), disassemble(inst, pc));
                 }
             }
             Ok(Step::Trapped { pc, cause, tval }) => {

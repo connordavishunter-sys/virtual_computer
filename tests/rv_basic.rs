@@ -92,6 +92,51 @@ fn the_disassembler_names_instructions() {
     assert!(at(csrrw(ZERO, 0x305, T0)).contains("mtvec"));
 }
 
+#[test]
+fn compressed_instructions_run_and_are_shown_as_what_they_expand_to() {
+    use vcomp::rvc::expand;
+    // c.li a0, 7 ; c.addi a0, 1 ; c.slli a0, 2 ; c.mv a1, a0 ; c.add a1, a0 ; c.nop ; jal x0, . (4 bytes)
+    let halves: [u16; 6] = [0x451d, 0x0505, 0x050a, 0x85aa, 0x95aa, 0x0001];
+    let mut image: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+    image.extend(jal(ZERO, 0).to_le_bytes());
+    let r = run_bytes(&image, 7);
+    assert_eq!(r.cpu.regs[A0 as usize], 32);
+    assert_eq!(r.cpu.regs[A1 as usize], 64);
+    assert_eq!(r.cpu.pc, RAM_BASE + 12, "stopped on the jal after six 2-byte instructions");
+    assert_eq!(expand(0x451d), Some(addi(A0, ZERO, 7)));
+    assert_eq!(expand(0x8082), Some(jalr(ZERO, RA, 0)), "c.jr ra");
+    assert_eq!(expand(0x9002), Some(EBREAK));
+    // all-zero, c.fld, c.fsd, c.jr x0, c.lwsp x0
+    for illegal in [0x0000u16, 0x2000, 0xa000, 0x8002, 0x4002] {
+        assert!(expand(illegal).is_none(), "{illegal:#06x}");
+    }
+    let at = |w: u32| disassemble(w, RAM_BASE);
+    assert_eq!(at(0x451d), "li a0, 7");
+    assert_eq!(at(0x8082), "ret");
+    assert!(at(0x0000).starts_with(".short"), "{}", at(0));
+    // a compressed instruction that traps reports the 16 bits, not an expansion
+    let r = run_bytes(&0x2000u16.to_le_bytes(), 3);
+    assert_eq!(r.result, Err(Fault::NoHandler { cause: 2, pc: RAM_BASE, tval: 0x2000 }));
+    // the length of what the disassembler is shown
+    assert_eq!(vcomp::disasm::inst_len(0x0001), 2);
+    assert_eq!(vcomp::disasm::inst_len(0x0013), 4);
+}
+
+#[test]
+fn the_disasm_command_steps_by_instruction_length() {
+    let mut image: Vec<u8> = 0x0001u16.to_le_bytes().to_vec(); // c.nop
+    image.extend(addi(A0, ZERO, 1).to_le_bytes()); // at offset 2
+    image.extend(0x8082u16.to_le_bytes()); // c.jr ra at offset 6
+    let f = tmp("c.bin");
+    std::fs::write(&f, image).unwrap();
+    let o = vcomp(&["disasm", f.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[0].starts_with("80000000: 0001") && lines[1].starts_with("80000002: 00100513") && lines[2].starts_with("80000006: 8082"), "{text}");
+    let _ = std::fs::remove_file(&f);
+}
+
 fn vcomp(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_vcomp")).args(args).output().unwrap()
 }

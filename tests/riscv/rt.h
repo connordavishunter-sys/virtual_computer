@@ -6,6 +6,7 @@
 typedef unsigned long u64;
 typedef unsigned int u32;
 typedef unsigned char u8;
+typedef unsigned short u16;
 
 // Where the console and the "stop the machine" register are differs between the two machines. They
 // are variables, not constants, so that the code (and so every address) is the same in both builds.
@@ -62,6 +63,8 @@ extern struct trapinfo mtrap, strap;
 extern int (*m_hook)(struct frame *);
 extern int (*s_hook)(struct frame *);
 
+extern char leave_point[];
+static inline u64 leave_point_addr(void) { return (u64)leave_point; }
 #define EXIT_TO_M 0x7F
 // Run fn(arg) in mode (0 = U, 1 = S) and return the value it passes to `ecall` with a7 = EXIT_TO_M.
 u64 enter(u64 mode, u64 (*fn)(u64), u64 arg);

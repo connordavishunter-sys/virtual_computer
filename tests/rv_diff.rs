@@ -1,7 +1,8 @@
 //! Differential tests: the same program runs on this machine and on QEMU's `virt` machine, and
 //! everything it can observe has to match. They need `qemu-system-riscv64`; without it they pass
 //! after saying so. `VCOMP_DIFF_N` sets how many random programs to try (default 24) and
-//! `VCOMP_DIFF_SEED` runs one seed on its own.
+//! `VCOMP_DIFF_SEED` runs one seed on its own (with `VCOMP_DIFF_COUNT` instructions, and
+//! `VCOMP_DIFF_DUMP=FILE` saving the program).
 
 mod common;
 use common::*;
@@ -55,6 +56,113 @@ impl Rng {
     }
 }
 
+/// Encoders for compressed instructions, for the random programs. Registers named with a prime
+/// (`rd'`) are x8..x15 and are given here as 0..7.
+mod rvc {
+    fn ci(f3: u32, rd: u32, imm6: u32, op: u32) -> u16 {
+        (f3 << 13 | (imm6 >> 5 & 1) << 12 | rd << 7 | (imm6 & 31) << 2 | op) as u16
+    }
+    pub fn addi(rd: u32, imm6: u32) -> u16 { ci(0, rd, imm6, 1) }
+    pub fn addiw(rd: u32, imm6: u32) -> u16 { ci(1, rd, imm6, 1) }
+    pub fn li(rd: u32, imm6: u32) -> u16 { ci(2, rd, imm6, 1) }
+    pub fn lui(rd: u32, imm6: u32) -> u16 { ci(3, rd, imm6, 1) }
+    pub fn slli(rd: u32, sh: u32) -> u16 { ci(0, rd, sh, 2) }
+    pub fn addi16sp(n: u32) -> u16 {
+        (3 << 13 | (n >> 9 & 1) << 12 | 2 << 7 | (n >> 4 & 1) << 6 | (n >> 6 & 1) << 5 | (n >> 7 & 3) << 3 | (n >> 5 & 1) << 2 | 1) as u16
+    }
+    pub fn addi4spn(rd: u32, n: u32) -> u16 {
+        ((n >> 4 & 3) << 11 | (n >> 6 & 15) << 7 | (n >> 2 & 1) << 6 | (n >> 3 & 1) << 5 | rd << 2) as u16
+    }
+    /// funct2 = 0 srli, 1 srai, 2 andi
+    pub fn shift_andi(f2: u32, rd: u32, imm6: u32) -> u16 {
+        (4 << 13 | (imm6 >> 5 & 1) << 12 | f2 << 10 | rd << 7 | (imm6 & 31) << 2 | 1) as u16
+    }
+    /// 0 sub, 1 xor, 2 or, 3 and; with `w`: 0 subw, 1 addw (only 0 and 1)
+    pub fn alu(w: bool, f: u32, rd: u32, rs2: u32) -> u16 {
+        (4 << 13 | (w as u32) << 12 | 3 << 10 | rd << 7 | f << 5 | rs2 << 2 | 1) as u16
+    }
+    pub fn mv(rd: u32, rs2: u32) -> u16 { (4 << 13 | rd << 7 | rs2 << 2 | 2) as u16 }
+    pub fn add(rd: u32, rs2: u32) -> u16 { (4 << 13 | 1 << 12 | rd << 7 | rs2 << 2 | 2) as u16 }
+    pub fn lw(rd: u32, rs1: u32, off: u32) -> u16 {
+        (2 << 13 | (off >> 3 & 7) << 10 | rs1 << 7 | (off >> 2 & 1) << 6 | (off >> 6 & 1) << 5 | rd << 2) as u16
+    }
+    pub fn ld(rd: u32, rs1: u32, off: u32) -> u16 {
+        (3 << 13 | (off >> 3 & 7) << 10 | rs1 << 7 | (off >> 6 & 3) << 5 | rd << 2) as u16
+    }
+    pub fn sw(rs2: u32, rs1: u32, off: u32) -> u16 { lw(rs2, rs1, off) | 4 << 13 }
+    pub fn sd(rs2: u32, rs1: u32, off: u32) -> u16 { ld(rs2, rs1, off) | 4 << 13 }
+    pub fn lwsp(rd: u32, off: u32) -> u16 {
+        (2 << 13 | (off >> 5 & 1) << 12 | rd << 7 | (off >> 2 & 7) << 4 | (off >> 6 & 3) << 2 | 2) as u16
+    }
+    pub fn ldsp(rd: u32, off: u32) -> u16 {
+        (3 << 13 | (off >> 5 & 1) << 12 | rd << 7 | (off >> 3 & 3) << 5 | (off >> 6 & 7) << 2 | 2) as u16
+    }
+    pub fn swsp(rs2: u32, off: u32) -> u16 {
+        (6 << 13 | (off >> 2 & 15) << 9 | (off >> 6 & 3) << 7 | rs2 << 2 | 2) as u16
+    }
+    pub fn sdsp(rs2: u32, off: u32) -> u16 {
+        (7 << 13 | (off >> 3 & 7) << 10 | (off >> 6 & 7) << 7 | rs2 << 2 | 2) as u16
+    }
+}
+
+fn pair(a: u16, b: u16) -> u32 {
+    a as u32 | (b as u32) << 16
+}
+
+/// Two compressed instructions (4 bytes, so one unit), or a base-register setup and two memory
+/// ones. The registers x1..x28 are the pool; x8..x15 are the ones the short forms can name.
+fn compressed_unit(rng: &mut Rng) -> Vec<u32> {
+    let (r, imm6) = (1 + rng.below(28) as u32, rng.below(64) as u32);
+    let p = |rng: &mut Rng| rng.below(8) as u32; // rd' or rs2'
+    let one = |rng: &mut Rng| -> u16 {
+        let (r, imm6) = (1 + rng.below(28) as u32, rng.below(64) as u32);
+        match rng.below(16) {
+            0 => rvc::addi(r, imm6),
+            1 => rvc::addiw(r, imm6),
+            2 => rvc::li(r, imm6),
+            3 => rvc::lui(if r == 2 { 3 } else { r }, if imm6 == 0 { 1 } else { imm6 }),
+            4 => rvc::slli(r, imm6),
+            5 => rvc::addi16sp((16 * (1 + rng.below(31) as u32)) | ((rng.below(2) as u32) << 9)),
+            6 => rvc::addi4spn(p(rng), 4 * (1 + rng.below(255) as u32)),
+            7 => rvc::shift_andi(rng.below(3) as u32, p(rng), imm6),
+            8 => rvc::alu(false, rng.below(4) as u32, p(rng), p(rng)),
+            9 => rvc::alu(true, rng.below(2) as u32, p(rng), p(rng)),
+            10 => rvc::mv(r, 1 + rng.below(28) as u32),
+            11 => rvc::add(r, 1 + rng.below(28) as u32),
+            12 => 0x0001, // c.nop
+            _ => rvc::addi(r, imm6),
+        }
+    };
+    if rng.below(3) != 0 {
+        let (a, b) = (one(rng), one(rng));
+        return vec![pair(a, b)];
+    }
+    // memory: sp-relative or through x8 (set to the scratch area first). The base is never an
+    // operand's destination, so both instructions see it.
+    if rng.below(2) == 0 {
+        let x = |rng: &mut Rng| 1 + rng.below(7) as u32; // rd' = x9..x15
+        let mem = |rng: &mut Rng| match rng.below(4) {
+            0 => rvc::lw(x(rng), 0, 4 * rng.below(32) as u32),
+            1 => rvc::ld(x(rng), 0, 8 * rng.below(32) as u32),
+            2 => rvc::sw(rng.below(8) as u32, 0, 4 * rng.below(32) as u32),
+            _ => rvc::sd(rng.below(8) as u32, 0, 8 * rng.below(32) as u32),
+        };
+        let (a, b) = (mem(rng), mem(rng));
+        vec![addi(8, 30, 0), pair(a, b)]
+    } else {
+        let x = |rng: &mut Rng| 3 + rng.below(25) as u32; // not x2
+        let mem = |rng: &mut Rng| match rng.below(4) {
+            0 => rvc::lwsp(x(rng), 4 * rng.below(64) as u32),
+            1 => rvc::ldsp(x(rng), 8 * rng.below(64) as u32),
+            2 => rvc::swsp(rng.below(32) as u32, 4 * rng.below(64) as u32),
+            _ => rvc::sdsp(rng.below(32) as u32, 8 * rng.below(64) as u32),
+        };
+        let (a, b) = (mem(rng), mem(rng));
+        let _ = (r, imm6);
+        vec![addi(2, 30, 0), pair(a, b)]
+    }
+}
+
 const SCRATCH: u64 = RAM_BASE + 0x8000;
 const MEM_SPAN: u64 = 0x300;
 /// Registers x30 (scratch base) and x31 (tail) are not random; x29 holds an AMO address.
@@ -74,7 +182,7 @@ fn random_program(seed: u64, count: usize, target: Target) -> Vec<u8> {
     for i in 0..count {
         let left = count - i - 1;
         let (rd, rs1, rs2) = (rng.reg(), rng.reg0(), rng.reg0());
-        let unit = match rng.below(100) {
+        let unit = match rng.below(125) {
             0..=24 => {
                 // register-register, including the M extension and the W forms
                 let (op, f3, f7) = rng.pick(&[
@@ -142,11 +250,20 @@ fn random_program(seed: u64, count: usize, target: Target) -> Vec<u8> {
                 // atomics on an aligned scratch address
                 let w = rng.below(2) == 0;
                 let size = if w { 4 } else { 8 };
-                let off = (rng.below(MEM_SPAN) & !(size - 1)) as i32;
+                let variant = rng.below(8);
+                // A lone lr and a lone sc stay in different halves of the area: whether an sc
+                // succeeds after an lr of another size, or after the value changed, is up to the
+                // implementation (QEMU compares values), so they must never meet.
+                let off = match variant {
+                    0 => rng.below(0x100),
+                    1 => 0x100 + rng.below(0x100),
+                    _ => rng.below(MEM_SPAN),
+                };
+                let off = (off & !(size - 1)) as i32;
                 let f3 = if w { 2 } else { 3 };
                 let order = rng.below(4) as u32;
                 let prep = addi(29, 30, off);
-                match rng.below(8) {
+                match variant {
                     0 => vec![prep, r_type(0x2F, rd, f3, 29, 0, 0x02 << 2 | order)],
                     1 => vec![prep, r_type(0x2F, rd, f3, 29, rs2, 0x03 << 2 | order)],
                     2 => vec![
@@ -170,7 +287,8 @@ fn random_program(seed: u64, count: usize, target: Target) -> Vec<u8> {
                     _ => vec![csrrsi(rd, 0x340, rng.below(32) as u32)],
                 }
             }
-            _ => vec![0x0FF0_000F], // fence
+            95..=99 => vec![0x0FF0_000F], // fence
+            _ => compressed_unit(&mut rng),
         };
         body.push(unit);
     }
@@ -258,7 +376,11 @@ fn random_programs_behave_like_qemu() {
         return;
     }
     if let Ok(s) = std::env::var("VCOMP_DIFF_SEED") {
-        compare(s.parse().unwrap(), 600).unwrap();
+        let count = std::env::var("VCOMP_DIFF_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+        if let Ok(path) = std::env::var("VCOMP_DIFF_DUMP") {
+            std::fs::write(&path, elf(RAM_BASE, &random_program(s.parse().unwrap(), count, Target::Vcomp))).unwrap();
+        }
+        compare(s.parse().unwrap(), count).unwrap();
         return;
     }
     let n: u64 = std::env::var("VCOMP_DIFF_N").ok().and_then(|v| v.parse().ok()).unwrap_or(24);

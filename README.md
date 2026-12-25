@@ -1,6 +1,6 @@
 # vcomp: a 64-bit RISC-V virtual computer
 
-vcomp emulates a RISC-V computer: **RV64IMA** with Zicsr and Zifencei, machine, supervisor and user
+vcomp emulates a RISC-V computer: **RV64IMAC** with Zicsr and Zifencei, machine, supervisor and user
 modes, **Sv39** paging, and the standard CLINT and PLIC. Around that sit vcomp's own small devices
 (console, keyboard, disk, framebuffer, sound, timer), which kept their registers from the first
 version of the project and moved to a window in the address space.
@@ -25,12 +25,12 @@ cargo test
 
 | | |
 |---|---|
-| ISA | RV64I, M (multiply/divide), A (atomics, `lr`/`sc`), Zicsr, Zifencei. No C, F or D. |
+| ISA | RV64I, M (multiply/divide), A (atomics, `lr`/`sc`), C (compressed, no floating-point forms), Zicsr, Zifencei. No F or D. |
 | Privilege | M, S and U. Traps, `mret`/`sret`, `medeleg`/`mideleg`, `wfi` with `TW`, `TVM`, `TSR`, `MPRV`, `SUM`, `MXR`. |
 | Paging | Sv39 with a software TLB (flushed on `satp` writes and `sfence.vma`). The hardware sets the accessed and dirty bits. Bare mode otherwise. |
 | Memory | Little-endian. RAM from `0x8000_0000`, size set by `--ram` (default 16M). Misaligned loads and stores work; misaligned atomics trap. |
 | Reset | M-mode, `pc = 0x8000_0000`, `sp` = top of RAM, `a0 = a1 = 0`, `mtimecmp` = never. |
-| CSRs | The usual M/S set, `cycle`/`time`/`instret` with `counteren` gating, `pmpcfg`/`pmpaddr` (stored, **not enforced**), `misa` reports RV64 A I M S U. |
+| CSRs | The usual M/S set, `cycle`/`time`/`instret` with `counteren` gating, `pmpcfg`/`pmpaddr` (stored, **not enforced**), `misa` reports RV64 A C I M S U. |
 | Timer | `mtime` at 10 MHz from the host clock, or one tick per N instructions with `--steps-timer N` (deterministic; `wfi` then jumps the clock to the deadline). |
 
 A trap to a handler at address 0 (an unset `mtvec`/`stvec`) stops the run and reports the cause, so a
@@ -102,7 +102,7 @@ There is no assembler of our own yet; use LLVM. With clang and lld installed:
 
 ```
 cd examples/riscv
-clang --target=riscv64 -march=rv64ima -mabi=lp64 -nostdlib -static -fuse-ld=lld -Wl,-T,link.ld hello.S -o hello.elf
+clang --target=riscv64 -march=rv64imac -mabi=lp64 -nostdlib -static -fuse-ld=lld -Wl,-T,link.ld hello.S -o hello.elf
 ../../target/release/vcomp run hello.elf          # hello from RISC-V
 ```
 
@@ -153,15 +153,19 @@ vcomp fs check demo.img [--fix]                          # exit 1 if anything is
 
 - `tests/rv_diff.rs`: random programs (ALU, M, atomics, loads and stores including misaligned ones,
   branches, CSR ops) run on both machines; every register and the scratch memory must agree.
-  `VCOMP_DIFF_N=600` runs more, `VCOMP_DIFF_SEED=n` replays one.
+  Compressed instructions are mixed in. `VCOMP_DIFF_N=600` runs more, `VCOMP_DIFF_SEED=n` replays one.
 - `tests/rv_system.rs`: bare-metal C programs in `tests/riscv/` (CSRs, traps and delegation,
   interrupts, Sv39 with every combination of PTE flags, superpages, `A`/`D` updates, `MPRV`) print a
   transcript. It must match the checked-in `expected/*.out` and QEMU's output. The binaries are
   committed; `tests/riscv/build.sh` rebuilds them (needs clang and lld), and
-  `VCOMP_BLESS=1 cargo test --test rv_system` rewrites the expected files.
+  `VCOMP_BLESS=1 cargo test --test rv_system` rewrites the expected files. Two of the programs are
+  about the C extension: `c.c` (mixed 2- and 4-byte code, links, an instruction that straddles a page
+  or the end of RAM) and `cexh.c`, which runs **every one of the 49152 compressed encodings** alone in
+  a known register state and prints what happened; only its digest is checked in.
 - Deliberate differences from QEMU (the transcripts skip those lines): vcomp implements fewer optional
   bits (`medeleg`, `mideleg`, `mie`, `mip` and `*counteren` masks, `marchid`), has no hypervisor, and
-  its `mtimecmp` resets to "never".
+  its `mtimecmp` resets to "never". (Four `cexh` encodings jump into QEMU's PCI window, where a fetch
+  reads all ones: an illegal instruction there, an access fault here.)
 
 The rest: `tests/rv_basic.rs` (instruction edge cases, the disassembler, the CLI), `tests/devices.rs`
 (console, keyboard, disk, sound, timer, PIT/PLIC interrupts, snapshots, ELF loading), `tests/audio.rs`
@@ -174,8 +178,7 @@ debugger and TUI, a monitor, a compiling Forth and a guest file-system library, 
 assembly, are kept in [legacy/](legacy/) (with their old README and tests) and are **not built**. The
 devices kept their registers so that these can be ported. Next steps, roughly in order:
 
-1. The **C extension** (compressed instructions), which compilers emit by default.
-2. A small **SBI** (or OpenSBI) and a device tree, which is what a kernel expects from firmware.
-3. A **16550 UART** (or a Linux driver for the console register), and drivers for the disk and timer.
-4. A RISC-V assembler and the monitor and Forth ported to it; the guest file-system library.
-5. Booting Linux (nommu first, then with Sv39).
+1. A small **SBI** (or OpenSBI) and a device tree, which is what a kernel expects from firmware.
+2. A **16550 UART** (or a Linux driver for the console register), and drivers for the disk and timer.
+3. A RISC-V assembler and the monitor and Forth ported to it; the guest file-system library.
+4. Booting Linux (nommu first, then with Sv39).

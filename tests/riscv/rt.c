@@ -55,7 +55,6 @@ void halt(void) {
 struct trapinfo mtrap, strap;
 int (*m_hook)(struct frame *);
 int (*s_hook)(struct frame *);
-extern char leave_point[];
 
 void show_trap(const char *what, struct trapinfo *t) {
     puts(what);

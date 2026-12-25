@@ -2,7 +2,7 @@
 name = "vcomp"
 version = "0.1.0"
 edition = "2021"
-description = "A 64-bit RISC-V (RV64IMA, Sv39) virtual computer with a console, keyboard, timer, disk, sound and display"
+description = "A 64-bit RISC-V (RV64IMAC, Sv39) virtual computer with a console, keyboard, timer, disk, sound and display"
 
 [lib]
 name = "vcomp"
@@ -11,3 +11,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "vcomp"
 path = "src/main.rs"
+
+# The conformance tests run tens of millions of guest instructions.
+[profile.test]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1

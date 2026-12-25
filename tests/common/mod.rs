@@ -255,7 +255,7 @@ pub fn exit_with_a0() -> Vec<u32> {
 
 /// The CPU QEMU is asked to be: RV64IMA with S and U modes, and none of the extensions this
 /// machine does not have, so that what is visible to a program is the same.
-pub const QEMU_CPU: &str = "rv64,c=false,f=false,d=false,h=false,zfa=false,zfh=false,zfhmin=false,zca=false,zcb=false,zcd=false,zcf=false,zcmp=false,zcmt=false,v=false,sstc=false,smaia=false,ssaia=false,svpbmt=false,svnapot=false,sscofpmf=false,smstateen=false,sv48=false,sv57=false,svadu=false,svade=false,zicboz=false,zicbom=false,zicbop=false,zawrs=false,zimop=false,zcmop=false,ziccrse=false,zicfilp=false,zicfiss=false,zicond=false,zihintntl=false,zihintpause=false,zba=false,zbb=false,zbc=false,zbs=false,zbkb=false,zkr=false,smepmp=false,ssnpm=false,smnpm=false,zalasr=false,zama16b=false,zabha=false,zacas=false,zfbfmin=false,zvfbfmin=false";
+pub const QEMU_CPU: &str = "rv64,c=true,f=false,d=false,h=false,zfa=false,zfh=false,zfhmin=false,zcb=false,zcd=false,zcf=false,zcmp=false,zcmt=false,v=false,sstc=false,smaia=false,ssaia=false,svpbmt=false,svnapot=false,sscofpmf=false,smstateen=false,sv48=false,sv57=false,svadu=false,svade=false,zicboz=false,zicbom=false,zicbop=false,zawrs=false,zimop=false,zcmop=false,ziccrse=false,zicfilp=false,zicfiss=false,zicond=false,zihintntl=false,zihintpause=false,zba=false,zbb=false,zbc=false,zbs=false,zbkb=false,zkr=false,smepmp=false,ssnpm=false,smnpm=false,zalasr=false,zama16b=false,zabha=false,zacas=false,zfbfmin=false,zvfbfmin=false";
 
 /// Is QEMU's RISC-V system emulator installed?
 pub fn have_qemu() -> bool {
@@ -289,7 +289,7 @@ pub fn run_qemu(elf: &[u8], tag: &str) -> Result<Vec<u8>, String> {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             break s;
         }
-        if start.elapsed().as_secs() > 20 {
+        if start.elapsed().as_secs() > 90 {
             let _ = child.kill();
             let _ = child.wait();
             return Err("qemu timed out".to_string());

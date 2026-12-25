@@ -1,4 +1,4 @@
-misa: 0x8000000000141101
+misa: 0x8000000000141105
 mvendorid: 0x0
 marchid: 0x0
 mimpid: 0x0
@@ -18,9 +18,9 @@ mip zero: 0x0
 mtvec 3: 0x80000040
 mtvec 1: 0x80000001
 mtvec 2: 0x80000001
-mepc 7: 0x80000004
-mepc ones: 0xfffffffffffffffc
-sepc 7: 0x80000004
+mepc 7: 0x80000006
+mepc ones: 0xfffffffffffffffe
+sepc 7: 0x80000006
 mcause ones: 0xffffffffffffffff
 mtval: 0x1234
 scause: 0x4d

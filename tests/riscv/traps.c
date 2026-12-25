@@ -22,9 +22,6 @@ static void machine_mode(void) {
     EXPECT("illegal ones", __asm__ volatile(".word 0xffffffff"));
     EXPECT("illegal opcode", __asm__ volatile(".word 0x0000007b"));
     EXPECT("illegal shift", __asm__ volatile(".word 0x40801013"));  // slli with a bad funct7
-    EXPECT("jalr to a misaligned address", __asm__ volatile("jalr x0, 2(%0)" ::"r"((u64)machine_mode)));
-    EXPECT("taken branch to a misaligned address", __asm__ volatile("beq zero, zero, .+6\n nop\n nop"));
-    EXPECT("untaken branch to a misaligned address", __asm__ volatile("bne zero, zero, .+6"));
 
     buf[0] = 0x1122334455667788UL;
     buf[1] = 0x99aabbccddeeff00UL;
