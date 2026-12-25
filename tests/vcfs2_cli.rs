@@ -1,10 +1,10 @@
-//! `vcomp fs ...`, the command line for VCFS v2 (the library itself is tested in tests/vcfs2.rs).
+//! `pebble fs ...`, the command line for VCFS v2 (the library itself is tested in tests/vcfs2.rs).
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-fn vcomp(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vcomp")).args(args).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap()
+fn pebble(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pebble")).args(args).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap()
 }
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).to_string()
@@ -13,16 +13,16 @@ fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).to_string()
 }
 fn ok(args: &[&str]) -> String {
-    let o = vcomp(args);
+    let o = pebble(args);
     assert!(o.status.success(), "{args:?}: {}", err(&o));
     out(&o)
 }
 /// A version 1 disk of `size` bytes holding `files`, made with the legacy library (src/fs1.rs).
 fn make_v1(path: &std::path::Path, size: u64, files: &[(&str, Vec<u8>)]) {
-    use vcomp::disk::FileDisk;
+    use pebble::disk::FileDisk;
     let mut disk = FileDisk::open_or_create(path.to_str().unwrap(), Some(size)).unwrap();
-    vcomp::fs1::Fs::mkfs(&mut disk, 2).unwrap();
-    let mut fs = vcomp::fs1::Fs::mount(&mut disk).unwrap();
+    pebble::fs1::Fs::mkfs(&mut disk, 2).unwrap();
+    let mut fs = pebble::fs1::Fs::mount(&mut disk).unwrap();
     for (name, data) in files {
         fs.write(name, data).unwrap();
     }
@@ -34,7 +34,7 @@ fn hello() -> Vec<u8> {
 }
 
 fn tmp(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("vcomp-fs2-{}-{name}", std::process::id()))
+    std::env::temp_dir().join(format!("pebble-fs2-{}-{name}", std::process::id()))
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn the_whole_cycle() {
     ok(&["fs", "mv", i, "/docs/old", "/older"]);
     assert_eq!(ok(&["fs", "ls", i, "/older"]), "milk.txt\n");
     ok(&["fs", "chmod", i, "-w", "/older/milk.txt"]);
-    let o = vcomp(&["fs", "rm", i, "/older/milk.txt"]);
+    let o = pebble(&["fs", "rm", i, "/older/milk.txt"]);
     assert!(err(&o).contains("read-only"), "{}", err(&o));
     ok(&["fs", "chmod", i, "+w", "/older/milk.txt"]);
     ok(&["fs", "rm", i, "/older/milk.txt"]);
@@ -104,10 +104,10 @@ fn mistakes_are_explained() {
     let img = tmp("err.img");
     let _ = std::fs::remove_file(&img);
     let i = img.to_str().unwrap();
-    let o = vcomp(&["fs", "ls", i]);
+    let o = pebble(&["fs", "ls", i]);
     assert!(!o.status.success() && err(&o).contains("no such disk image"), "{}", err(&o));
     ok(&["fs", "mkfs", i, "--size", "16K"]);
-    let o = vcomp(&["fs", "mkfs", i, "--size", "32K"]);
+    let o = pebble(&["fs", "mkfs", i, "--size", "32K"]);
     assert!(err(&o).contains("already exists"), "{}", err(&o));
     for (args, want) in [
         (vec!["fs", "get", i, "nope"], "no such file or directory 'nope'"),
@@ -119,15 +119,15 @@ fn mistakes_are_explained() {
         (vec!["fs", "frobnicate", i], "unknown fs command"),
         (vec!["fs", "mkfs", i, "--dir", "2"], "unknown option '--dir'"),
     ] {
-        let o = vcomp(&args);
+        let o = pebble(&args);
         assert!(!o.status.success() && err(&o).contains(want), "{args:?}: {}", err(&o));
     }
-    assert!(!vcomp(&["fs"]).status.success());
+    assert!(!pebble(&["fs"]).status.success());
     // a version 1 disk is recognised
     let old = tmp("v1.img");
     let _ = std::fs::remove_file(&old);
     make_v1(&old, 16 * 1024, &[]);
-    let o = vcomp(&["fs", "ls", old.to_str().unwrap()]);
+    let o = pebble(&["fs", "ls", old.to_str().unwrap()]);
     assert!(err(&o).contains("version 1") && err(&o).contains("upgrade"), "{}", err(&o));
     let _ = std::fs::remove_file(&old);
     let _ = std::fs::remove_file(&img);
@@ -145,10 +145,10 @@ fn check_reports_and_fix_repairs() {
     let before = d.clone();
     d[512 + 20 * 4..512 + 20 * 4 + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
     std::fs::write(&img, &d).unwrap();
-    let o = vcomp(&["fs", "check", i]);
+    let o = pebble(&["fs", "check", i]);
     assert_eq!(o.status.code(), Some(1), "{}", out(&o));
     assert!(out(&o).contains("1 sector(s) are in use but nothing reaches them (first: 20)"), "{}", out(&o));
-    let o = vcomp(&["fs", "check", i, "--fix"]);
+    let o = pebble(&["fs", "check", i, "--fix"]);
     assert!(o.status.success(), "{}{}", out(&o), err(&o));
     assert!(out(&o).contains("fixed: 1 sector(s)"), "{}", out(&o));
     assert_eq!(std::fs::read(&img).unwrap(), before, "the repair put everything back");
@@ -176,9 +176,9 @@ fn upgrade_copies_a_version_1_disk_into_a_new_image() {
     assert_eq!(ok(&["fs", "get", n, "cargo", "-"]), std::fs::read_to_string("Cargo.toml").unwrap());
     ok(&["fs", "check", n]);
 
-    let again = vcomp(&["fs", "upgrade", o, n]);
+    let again = pebble(&["fs", "upgrade", o, n]);
     assert!(err(&again).contains("already exists"), "never overwrites: {}", err(&again));
-    let bad = vcomp(&["fs", "upgrade", o, tmp("up-bad.img").to_str().unwrap(), "--exec", "nope"]);
+    let bad = pebble(&["fs", "upgrade", o, tmp("up-bad.img").to_str().unwrap(), "--exec", "nope"]);
     assert!(err(&bad).contains("no such file"), "{}", err(&bad));
     assert!(!tmp("up-bad.img").exists(), "a failed upgrade leaves no image behind");
     for p in [&old, &new] {

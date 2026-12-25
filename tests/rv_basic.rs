@@ -1,12 +1,12 @@
 //! Directed tests of instruction semantics (the random differential test is rv_diff.rs), the
-//! disassembler, and the `vcomp run` / `vcomp disasm` commands.
+//! disassembler, and the `pebble run` / `pebble disasm` commands.
 
 mod common;
 use common::*;
 use std::process::Command;
-use vcomp::cpu::Fault;
-use vcomp::disasm::disassemble;
-use vcomp::platform::*;
+use pebble::cpu::Fault;
+use pebble::disasm::disassemble;
+use pebble::platform::*;
 
 fn regs_after(code: &[u32]) -> [u64; 32] {
     let mut c = code.to_vec();
@@ -94,7 +94,7 @@ fn the_disassembler_names_instructions() {
 
 #[test]
 fn compressed_instructions_run_and_are_shown_as_what_they_expand_to() {
-    use vcomp::rvc::expand;
+    use pebble::rvc::expand;
     // c.li a0, 7 ; c.addi a0, 1 ; c.slli a0, 2 ; c.mv a1, a0 ; c.add a1, a0 ; c.nop ; jal x0, . (4 bytes)
     let halves: [u16; 6] = [0x451d, 0x0505, 0x050a, 0x85aa, 0x95aa, 0x0001];
     let mut image: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
@@ -118,8 +118,8 @@ fn compressed_instructions_run_and_are_shown_as_what_they_expand_to() {
     let r = run_bytes(&0x2000u16.to_le_bytes(), 3);
     assert_eq!(r.result, Err(Fault::NoHandler { cause: 2, pc: RAM_BASE, tval: 0x2000 }));
     // the length of what the disassembler is shown
-    assert_eq!(vcomp::disasm::inst_len(0x0001), 2);
-    assert_eq!(vcomp::disasm::inst_len(0x0013), 4);
+    assert_eq!(pebble::disasm::inst_len(0x0001), 2);
+    assert_eq!(pebble::disasm::inst_len(0x0013), 4);
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn the_disasm_command_steps_by_instruction_length() {
     image.extend(0x8082u16.to_le_bytes()); // c.jr ra at offset 6
     let f = tmp("c.bin");
     std::fs::write(&f, image).unwrap();
-    let o = vcomp(&["disasm", f.to_str().unwrap()]);
+    let o = pebble(&["disasm", f.to_str().unwrap()]);
     let text = String::from_utf8_lossy(&o.stdout).to_string();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 3, "{text}");
@@ -137,12 +137,12 @@ fn the_disasm_command_steps_by_instruction_length() {
     let _ = std::fs::remove_file(&f);
 }
 
-fn vcomp(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_vcomp")).args(args).output().unwrap()
+fn pebble(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_pebble")).args(args).output().unwrap()
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("vcomp-basic-{}-{name}", std::process::id()))
+    std::env::temp_dir().join(format!("pebble-basic-{}-{name}", std::process::id()))
 }
 
 #[test]
@@ -161,17 +161,17 @@ fn the_run_command_runs_flat_binaries_and_elf_files() {
     std::fs::write(&flat, bytes(&code)).unwrap();
     std::fs::write(&elffile, elf(RAM_BASE, &bytes(&code))).unwrap();
     for f in [&flat, &elffile] {
-        let o = vcomp(&["run", f.to_str().unwrap()]);
+        let o = pebble(&["run", f.to_str().unwrap()]);
         assert_eq!(String::from_utf8_lossy(&o.stdout), "ok");
         assert_eq!(o.status.code(), Some(3), "{}", String::from_utf8_lossy(&o.stderr));
     }
-    let o = vcomp(&["run", flat.to_str().unwrap(), "--max-steps", "5"]);
+    let o = pebble(&["run", flat.to_str().unwrap(), "--max-steps", "5"]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("step limit"));
-    let o = vcomp(&["run", flat.to_str().unwrap(), "--trace"]);
+    let o = pebble(&["run", flat.to_str().unwrap(), "--trace"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("sb t1") || String::from_utf8_lossy(&o.stderr).contains("sb"), "trace shows instructions");
-    let o = vcomp(&["disasm", flat.to_str().unwrap()]);
+    let o = pebble(&["disasm", flat.to_str().unwrap()]);
     assert!(String::from_utf8_lossy(&o.stdout).contains("80000000"), "{}", String::from_utf8_lossy(&o.stdout));
-    let o = vcomp(&["run", "/no/such/file"]);
+    let o = pebble(&["run", "/no/such/file"]);
     assert!(!o.status.success());
     let _ = std::fs::remove_file(&flat);
     let _ = std::fs::remove_file(&elffile);

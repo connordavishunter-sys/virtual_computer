@@ -1,12 +1,12 @@
 //! Differential tests: the same program runs on this machine and on QEMU's `virt` machine, and
 //! everything it can observe has to match. They need `qemu-system-riscv64`; without it they pass
-//! after saying so. `VCOMP_DIFF_N` sets how many random programs to try (default 24) and
-//! `VCOMP_DIFF_SEED` runs one seed on its own (with `VCOMP_DIFF_COUNT` instructions, and
-//! `VCOMP_DIFF_DUMP=FILE` saving the program).
+//! after saying so. `PEBBLE_DIFF_N` sets how many random programs to try (default 24) and
+//! `PEBBLE_DIFF_SEED` runs one seed on its own (with `PEBBLE_DIFF_COUNT` instructions, and
+//! `PEBBLE_DIFF_DUMP=FILE` saving the program).
 
 mod common;
 use common::*;
-use vcomp::platform::RAM_BASE;
+use pebble::platform::RAM_BASE;
 
 struct Rng(u64);
 
@@ -347,7 +347,7 @@ fn random_program(seed: u64, count: usize, target: Target) -> Vec<u8> {
 }
 
 fn compare(seed: u64, count: usize) -> Result<(), String> {
-    let mine = run_elf(&elf(RAM_BASE, &random_program(seed, count, Target::Vcomp)), 5_000_000)?;
+    let mine = run_elf(&elf(RAM_BASE, &random_program(seed, count, Target::Pebble)), 5_000_000)?;
     let theirs = run_qemu(&elf(RAM_BASE, &random_program(seed, count, Target::Qemu)), &format!("s{seed}"))?;
     if mine == theirs {
         assert_eq!(mine.len(), 0x500, "seed {seed}: the program should write the whole dump");
@@ -361,7 +361,7 @@ fn compare(seed: u64, count: usize) -> Result<(), String> {
         format!("scratch memory at offset {at:#x}")
     };
     Err(format!(
-        "seed {seed}: outputs differ at {place}; vcomp has {} bytes, qemu {} (mine {:#04x?}, theirs {:#04x?})",
+        "seed {seed}: outputs differ at {place}; pebble has {} bytes, qemu {} (mine {:#04x?}, theirs {:#04x?})",
         mine.len(),
         theirs.len(),
         mine.get(at),
@@ -375,15 +375,15 @@ fn random_programs_behave_like_qemu() {
         eprintln!("qemu-system-riscv64 is not installed: skipping");
         return;
     }
-    if let Ok(s) = std::env::var("VCOMP_DIFF_SEED") {
-        let count = std::env::var("VCOMP_DIFF_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
-        if let Ok(path) = std::env::var("VCOMP_DIFF_DUMP") {
-            std::fs::write(&path, elf(RAM_BASE, &random_program(s.parse().unwrap(), count, Target::Vcomp))).unwrap();
+    if let Ok(s) = std::env::var("PEBBLE_DIFF_SEED") {
+        let count = std::env::var("PEBBLE_DIFF_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+        if let Ok(path) = std::env::var("PEBBLE_DIFF_DUMP") {
+            std::fs::write(&path, elf(RAM_BASE, &random_program(s.parse().unwrap(), count, Target::Pebble))).unwrap();
         }
         compare(s.parse().unwrap(), count).unwrap();
         return;
     }
-    let n: u64 = std::env::var("VCOMP_DIFF_N").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+    let n: u64 = std::env::var("PEBBLE_DIFF_N").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
     let failures: Vec<String> = (1..=n).filter_map(|seed| compare(seed, 600).err()).collect();
     assert!(failures.is_empty(), "{} of {n} programs differ:\n{}", failures.len(), failures.join("\n"));
 }

@@ -1,4 +1,4 @@
-//! VCFS v2: the file system for vcomp disks. `docs/vcfs2.md` is the design and the reason for
+//! VCFS v2: the file system for pebble disks. `docs/vcfs2.md` is the design and the reason for
 //! every rule here; this module is the reference implementation that the guest library
 //! (`examples/lib/fs.asm`) must match byte for byte.
 //!
@@ -91,7 +91,7 @@ impl fmt::Display for FsError {
             FsError::NoFs => write!(f, "no file system on this disk (format it with mkfs)"),
             FsError::OldFormat => write!(
                 f,
-                "this disk has a version 1 file system (convert it with `vcomp fs upgrade OLD NEW`)"
+                "this disk has a version 1 file system (convert it with `pebble fs upgrade OLD NEW`)"
             ),
             FsError::Damaged(why) => write!(f, "the file system is damaged: {why}"),
             FsError::NotFound(n) => write!(f, "no such file or directory '{n}'"),

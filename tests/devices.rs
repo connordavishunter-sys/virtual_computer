@@ -7,10 +7,10 @@ use common::*;
 use std::cell::RefCell;
 use std::io::Cursor;
 use std::rc::Rc;
-use vcomp::audio::{note, tone, Clock, VecSink};
-use vcomp::cpu::{Cpu, Fault, Step};
-use vcomp::disk::Storage;
-use vcomp::platform::*;
+use pebble::audio::{note, tone, Clock, VecSink};
+use pebble::cpu::{Cpu, Fault, Step};
+use pebble::disk::Storage;
+use pebble::platform::*;
 
 /// Code that stores the constant `v` to the 8-byte slot at physical address `addr`.
 fn store64(addr: u64, v: u64) -> Vec<u32> {
@@ -245,7 +245,7 @@ fn a_bad_audio_block_is_reported_and_queues_nothing() {
 /// A machine whose clock is the instruction count: one `mtime` tick per `n` steps.
 fn stepped(code: &[u32], n: u64) -> Cpu {
     let (mut cpu, _) = machine(1 << 20, b"", &bytes(code));
-    cpu.set_timebase(vcomp::bus::Timebase::Steps(n));
+    cpu.set_timebase(pebble::bus::Timebase::Steps(n));
     cpu
 }
 
@@ -356,7 +356,7 @@ fn a_snapshot_resumes_where_it_left_off() {
     let (mut a, out_a) = machine(1 << 20, b"", &code);
     assert_eq!(a.run(1000), Err(Fault::StepLimit));
     let snap = a.save_state();
-    assert_eq!(vcomp::cpu::snapshot_ram_size(&snap), Ok(1 << 20));
+    assert_eq!(pebble::cpu::snapshot_ram_size(&snap), Ok(1 << 20));
     let (mut b, out_b) = machine(1 << 20, b"", &[]);
     b.load_state(&snap).unwrap();
     assert_eq!((b.pc, b.regs), (a.pc, a.regs));
@@ -364,7 +364,7 @@ fn a_snapshot_resumes_where_it_left_off() {
     assert_eq!(b.run(10_000_000), Ok(0));
     assert_eq!(a.regs, b.regs);
     assert_eq!(out_a.text(), out_b.text());
-    assert!(vcomp::cpu::snapshot_ram_size(b"nonsense").is_err());
+    assert!(pebble::cpu::snapshot_ram_size(b"nonsense").is_err());
     assert!(b.load_state(b"VCSNAP\0 not really").is_err());
 }
 

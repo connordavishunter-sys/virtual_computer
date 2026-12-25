@@ -7,11 +7,11 @@
 //! ```text
 //! 0x0200_0000  CLINT     software interrupt, timer (mtime, mtimecmp)
 //! 0x0c00_0000  PLIC      external interrupts: 1 = PIT, 2 = keyboard
-//! 0x1100_0000  DEV       the vcomp devices below (console, keyboard, PIT, disk, sound, display)
+//! 0x1100_0000  DEV       the pebble devices below (console, keyboard, PIT, disk, sound, display)
 //! 0x8000_0000  RAM
 //! ```
 //!
-//! # The vcomp devices
+//! # The pebble devices
 //!
 //! They are the original devices with the registers they always had, now in a window at
 //! [`DEV_BASE`]. Each register is an 8-byte slot: access it at the start of the slot with any
@@ -133,7 +133,7 @@ pub const DISK_READ: u64 = 1;
 pub const DISK_WRITE: u64 = 2;
 /// Status: done.
 pub const DISK_OK: u64 = 0;
-/// Status: no disk is attached (start `vcomp` with `--disk`).
+/// Status: no disk is attached (start `pebble` with `--disk`).
 pub const DISK_E_NODISK: u64 = 1;
 /// Status: the sectors are not all on the disk.
 pub const DISK_E_RANGE: u64 = 2;

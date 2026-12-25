@@ -1,4 +1,4 @@
-//! Physical memory and the devices on it: RAM, CLINT, PLIC and the vcomp devices.
+//! Physical memory and the devices on it: RAM, CLINT, PLIC and the pebble devices.
 
 use crate::audio::{Audio, Clock};
 use crate::disk::Storage;

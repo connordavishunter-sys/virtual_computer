@@ -1,8 +1,8 @@
 //! VCFS **v1**, the original format: one flat directory, every file one run of sectors.
 //! Kept because the guest library (`examples/lib/fs.asm`) and the monitor still speak it, and
-//! because `vcomp fs upgrade` reads it. The current format is `crate::fs` (VCFS v2, see docs/vcfs2.md).
+//! because `pebble fs upgrade` reads it. The current format is `crate::fs` (VCFS v2, see docs/vcfs2.md).
 //!
-//! A very small file system for vcomp disks, usable from the host and from the guest
+//! A very small file system for pebble disks, usable from the host and from the guest
 //! (`examples/lib/fs.asm`, used by the monitor). Both must agree on every byte.
 //!
 //! Everything is little-endian and 512-byte sectors. A file is a run of consecutive sectors;

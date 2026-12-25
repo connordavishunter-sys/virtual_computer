@@ -1,6 +1,6 @@
 # VCFS v2: design
 
-Status: **built on the host**: `src/fs.rs`, `vcomp fs` (tests: `tests/vcfs2.rs`, `tests/vcfs2_cli.rs`). The guest
+Status: **built on the host**: `src/fs.rs`, `pebble fs` (tests: `tests/vcfs2.rs`, `tests/vcfs2_cli.rs`). The guest
 library `examples/lib/fs.asm`, the monitor and the Forth's `INCLUDE` were built for the machine's first instruction set and now live in
 `legacy/` (with `legacy/tests/fs.rs`), waiting to be ported to RISC-V; where this document says `examples/...`, read `legacy/examples/...`. The legacy
 version 1 library stays as `src/fs1.rs`, only so that `upgrade` and the tests can read and make version 1 disks.
@@ -17,7 +17,7 @@ Revision 3: 32-bit FAT, on-disk `..`, `run` requires the executable flag, 31-cha
 
 Non-goals: per-user permissions, links, journaling.
 
-It must still be **small enough to write in vcomp assembly** (the monitor's library), and the host
+It must still be **small enough to write in the original machine's assembly** (the monitor's library), and the host
 (`src/fs.rs`) and guest (`examples/lib/fs.asm`) must still build the same image byte for byte.
 
 ## Layout
@@ -154,12 +154,12 @@ a 1 GiB disk needs 256 KiB).
 
 **What was built differently from the plan:** the guest `fsck` (`examples/lib/fsck.asm`) finds exactly the problems the host
 finds (`tests/fs.rs` damages a disk sixteen ways and compares the counts) but **repairs nothing**; `fix` is the host's
-`vcomp fs check --fix`. The monitor says so when it finds a problem. Repairing in assembly would roughly double the code
+`pebble fs check --fix`. The monitor says so when it finds a problem. Repairing in assembly would roughly double the code
 for something the host does better, and the host can always be reached with the disk image.
 
 ## What changes in the programs
 
-**Host (`vcomp fs`):** `mkfs`, `ls [-l] [-R] [PATH]`, `put`, `get`, `rm`, `mkdir`, `mv`, `chmod`,
+**Host (`pebble fs`):** `mkfs`, `ls [-l] [-R] [PATH]`, `put`, `get`, `rm`, `mkdir`, `mv`, `chmod`,
 `df`, `check`, `check --fix`, and `upgrade OLD.img NEW.img` (v1 to v2, to a **new** image; never in
 place). `put` of a `.asm` file still assembles it for `0x8000` and now marks it executable.
 
@@ -201,7 +201,7 @@ the variable `fs_fixed_time` is nonzero, so tests can make identical images (the
 ## Build order
 
 1. ~~`src/fs.rs` v2 plus unit tests and the crash sweep (the reference implementation).~~ Done: `tests/vcfs2.rs`. The sweep cuts the power after every disk write of every operation (replace, create, create that grows the directory, append to four kinds of file, rm, rmdir, mkdir, rename, chmod, touch, moving a file or a directory, replacing on a nearly full disk) and checks that `fsck` finds only what a crash can leave, that each file reads as exactly old or exactly new, and that `fsck --fix` leaves a clean disk that takes new files. Breaking the write order on purpose makes it fail.
-2. ~~`vcomp fs` subcommands and `upgrade`.~~ Done: `tests/vcfs2_cli.rs`.
+2. ~~`pebble fs` subcommands and `upgrade`.~~ Done: `tests/vcfs2_cli.rs`.
 3. ~~`examples/lib/fs.asm`, then the byte-for-byte test against the host.~~ Done: `tests/fs.rs` (the same script of operations on both sides, with a fixed clock, gives identical disks; also a 40 000-sector disk with several FAT sectors, a full disk, moves into full directories).
 4. ~~Monitor commands and `ls -l` date printing; the Forth's `INCLUDE`.~~ Done, with a guest `fsck` that reports but does not repair.
 5. ~~README, and the examples and tests that `run NAME` a file.~~ Done. The monitor grew to about 15 KB, so the scratch addresses that `tests/monitor.rs` used (0x2000-0x4000) moved up to 0x5000-0x6000.

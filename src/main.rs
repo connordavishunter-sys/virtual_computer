@@ -1,15 +1,15 @@
 use std::io::{self, Write};
-use vcomp::cpu::{cause_name, Cpu, Fault, Step, CAUSE_INTERRUPT};
-use vcomp::disasm::{disassemble, reg_name};
-use vcomp::disk::FileDisk;
+use pebble::cpu::{cause_name, Cpu, Fault, Step, CAUSE_INTERRUPT};
+use pebble::disasm::{disassemble, reg_name};
+use pebble::disk::FileDisk;
 
 const USAGE: &str = "\
-vcomp - a simple 64-bit virtual computer (RISC-V RV64IMAC, Sv39)
+pebble - a simple 64-bit virtual computer (RISC-V RV64IMAC, Sv39)
 
 USAGE:
-  vcomp run <prog.bin|prog.elf> [options]
-  vcomp disasm <prog.bin> [--base ADDR]   (default base 0x80000000)
-  vcomp fs <command> <image> ...   files and directories on a disk image (see FS below)
+  pebble run <prog.bin|prog.elf> [options]
+  pebble disasm <prog.bin> [--base ADDR]   (default base 0x80000000)
+  pebble fs <command> <image> ...   files and directories on a disk image (see FS below)
 
 The program is a flat binary (loaded at 0x80000000, the start of RAM, where execution begins) or
 an ELF executable (loaded where its segments say, started at its entry point). The machine starts
@@ -31,18 +31,18 @@ RUN OPTIONS:
   --save FILE        write a snapshot when the run ends (including at --max-steps)
 
 FS: the version 2 file system (docs/vcfs2.md): directories, growable files, times, crash-safe writes.
-  vcomp fs mkfs IMAGE [--size SIZE]    format, using the whole disk (--size creates the image)
-  vcomp fs ls [-l] [-R] IMAGE [PATH]   list a directory (-l: flags, size, modified time; -R: recurse)
-  vcomp fs put IMAGE FILE [PATH] [-x]  add or replace a file (named after FILE unless PATH says
+  pebble fs mkfs IMAGE [--size SIZE]    format, using the whole disk (--size creates the image)
+  pebble fs ls [-l] [-R] IMAGE [PATH]   list a directory (-l: flags, size, modified time; -R: recurse)
+  pebble fs put IMAGE FILE [PATH] [-x]  add or replace a file (named after FILE unless PATH says
                                        otherwise; -x makes it executable)
-  vcomp fs get IMAGE PATH [OUT]        copy a file out (OUT defaults to its name; - is stdout)
-  vcomp fs append IMAGE PATH FILE      add FILE's bytes to the end of a file
-  vcomp fs mkdir|rmdir|rm|touch IMAGE PATH
-  vcomp fs mv IMAGE FROM TO            rename or move (into TO if it is a directory)
-  vcomp fs chmod IMAGE +x|-x|+w|-w PATH   executable / read-only (-w makes read-only)
-  vcomp fs df IMAGE                    free space
-  vcomp fs check IMAGE [--fix]         check the whole disk; --fix repairs what a crash can leave
-  vcomp fs upgrade OLD NEW [--size SIZE] [--exec NAME]...   copy a version 1 disk into a new version 2 image
+  pebble fs get IMAGE PATH [OUT]        copy a file out (OUT defaults to its name; - is stdout)
+  pebble fs append IMAGE PATH FILE      add FILE's bytes to the end of a file
+  pebble fs mkdir|rmdir|rm|touch IMAGE PATH
+  pebble fs mv IMAGE FROM TO            rename or move (into TO if it is a directory)
+  pebble fs chmod IMAGE +x|-x|+w|-w PATH   executable / read-only (-w makes read-only)
+  pebble fs df IMAGE                    free space
+  pebble fs check IMAGE [--fix]         check the whole disk; --fix repairs what a crash can leave
+  pebble fs upgrade OLD NEW [--size SIZE] [--exec NAME]...   copy a version 1 disk into a new version 2 image
   Paths use / and may contain . and ..; they start at the root.
 
 Guest output goes to stdout; trace output goes to stderr. The guest keyboard reads stdin (a terminal
@@ -56,7 +56,7 @@ fn main() {
     // never leave the terminal in cbreak mode, even after a panic
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        vcomp::term::restore();
+        pebble::term::restore();
         default_hook(info);
     }));
     let code = match real_main() {
@@ -66,7 +66,7 @@ fn main() {
             1
         }
     };
-    vcomp::term::restore();
+    pebble::term::restore();
     std::process::exit(code);
 }
 
@@ -128,7 +128,7 @@ fn hex_inst(inst: u32) -> String {
 }
 
 fn cmd_disasm(args: &[String]) -> Result<i32, String> {
-    let (mut input, mut base) = (None, vcomp::platform::RAM_BASE);
+    let (mut input, mut base) = (None, pebble::platform::RAM_BASE);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -142,7 +142,7 @@ fn cmd_disasm(args: &[String]) -> Result<i32, String> {
     let mut at = 0;
     while at < bytes.len() {
         let half = u16::from_le_bytes([bytes[at], *bytes.get(at + 1).unwrap_or(&0)]);
-        let len = vcomp::disasm::inst_len(half);
+        let len = pebble::disasm::inst_len(half);
         let mut buf = [0u8; 4];
         let n = len.min(bytes.len() - at);
         buf[..n].copy_from_slice(&bytes[at..at + n]);
@@ -155,7 +155,7 @@ fn cmd_disasm(args: &[String]) -> Result<i32, String> {
 
 // ---------------------------------------------------------------- fs
 
-fn fs_long_line(e: &vcomp::fs::Entry) -> String {
+fn fs_long_line(e: &pebble::fs::Entry) -> String {
     let flags = format!(
         "{}{}{}",
         if e.is_dir() { 'd' } else { '-' },
@@ -163,16 +163,16 @@ fn fs_long_line(e: &vcomp::fs::Entry) -> String {
         if e.is_readonly() { 'r' } else { '-' }
     );
     let size = if e.is_dir() { "-".to_string() } else { e.size.to_string() };
-    format!("{flags} {size:>10} {} {}{}", vcomp::fs::format_time(e.mtime), e.name, if e.is_dir() { "/" } else { "" })
+    format!("{flags} {size:>10} {} {}{}", pebble::fs::format_time(e.mtime), e.name, if e.is_dir() { "/" } else { "" })
 }
 
 fn fs_list(
-    fs: &mut vcomp::fs::Fs,
+    fs: &mut pebble::fs::Fs,
     path: &str,
     long: bool,
     recursive: bool,
     header: bool,
-) -> Result<(), vcomp::fs::FsError> {
+) -> Result<(), pebble::fs::FsError> {
     let root = fs.root();
     let entries = fs.list(path, root)?;
     if header {
@@ -196,7 +196,7 @@ fn fs_list(
 }
 
 fn cmd_fs(args: &[String]) -> Result<i32, String> {
-    use vcomp::fs::{self as vfs, Fs, F_EXEC, F_RO};
+    use pebble::fs::{self as vfs, Fs, F_EXEC, F_RO};
     let sub = args.first().map(String::as_str).ok_or_else(|| format!("fs needs a command: {FS_COMMANDS}"))?;
     let mut it = args[1..].iter();
     let (mut pos, mut size, mut long, mut recursive, mut fix) = (Vec::new(), None, false, false, false);
@@ -220,12 +220,12 @@ fn cmd_fs(args: &[String]) -> Result<i32, String> {
     }
     let image = pos.first().ok_or_else(|| format!("fs {sub} needs a disk image"))?.clone();
     let need = |n: usize, what: &str| -> Result<(), String> {
-        if pos.len() == n { Ok(()) } else { Err(format!("usage: vcomp fs {sub} IMAGE{what}")) }
+        if pos.len() == n { Ok(()) } else { Err(format!("usage: pebble fs {sub} IMAGE{what}")) }
     };
     let fserr = |e: vfs::FsError| format!("{image}: {e}");
     let open_image = |path: &str| -> Result<FileDisk, String> {
         if !std::path::Path::new(path).exists() {
-            return Err(format!("{path}: no such disk image (make one with `vcomp fs mkfs {path} --size SIZE`)"));
+            return Err(format!("{path}: no such disk image (make one with `pebble fs mkfs {path} --size SIZE`)"));
         }
         FileDisk::open(path).map_err(|e| e.to_string())
     };
@@ -244,7 +244,7 @@ fn cmd_fs(args: &[String]) -> Result<i32, String> {
         }
         "ls" => {
             if pos.len() > 2 {
-                return Err("usage: vcomp fs ls [-l] [-R] IMAGE [PATH]".to_string());
+                return Err("usage: pebble fs ls [-l] [-R] IMAGE [PATH]".to_string());
             }
             let path = pos.get(1).map(String::as_str).unwrap_or("/");
             let mut disk = open_image(&image)?;
@@ -261,7 +261,7 @@ fn cmd_fs(args: &[String]) -> Result<i32, String> {
         }
         "put" => {
             if pos.len() < 2 || pos.len() > 3 {
-                return Err("usage: vcomp fs put IMAGE FILE [PATH]".to_string());
+                return Err("usage: pebble fs put IMAGE FILE [PATH]".to_string());
             }
             let file = &pos[1];
             let base = std::path::Path::new(file).file_name().and_then(|s| s.to_str()).unwrap_or(file);
@@ -279,7 +279,7 @@ fn cmd_fs(args: &[String]) -> Result<i32, String> {
         }
         "get" => {
             if pos.len() < 2 || pos.len() > 3 {
-                return Err("usage: vcomp fs get IMAGE PATH [OUT]".to_string());
+                return Err("usage: pebble fs get IMAGE PATH [OUT]".to_string());
             }
             let mut disk = open_image(&image)?;
             let mut fs = Fs::mount(&mut disk).map_err(fserr)?;
@@ -380,7 +380,7 @@ fn cmd_fs(args: &[String]) -> Result<i32, String> {
                 return Err(format!("{new} already exists (upgrade writes a new image and never overwrites one)"));
             }
             let mut old = open_image(&image)?;
-            let bytes = size.unwrap_or(vcomp::disk::Storage::len(&old));
+            let bytes = size.unwrap_or(pebble::disk::Storage::len(&old));
             let mut newdisk = FileDisk::create(new, bytes)?;
             match vfs::upgrade(&mut old, &mut newdisk, &exec, None) {
                 Ok(n) => println!("copied {n} file(s) from {image} to {new}"),
@@ -413,7 +413,7 @@ struct RunOpts {
     ram_set: bool,
     disk: Option<String>,
     disk_size: Option<u64>,
-    audio: vcomp::audio::AudioOpts,
+    audio: pebble::audio::AudioOpts,
 }
 
 fn parse_run(args: &[String]) -> Result<RunOpts, String> {
@@ -500,7 +500,7 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         Some(path) => {
             let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
             if !o.ram_set {
-                o.ram = vcomp::cpu::snapshot_ram_size(&bytes).map_err(|e| format!("{path}: {e}"))?;
+                o.ram = pebble::cpu::snapshot_ram_size(&bytes).map_err(|e| format!("{path}: {e}"))?;
             }
             Some(bytes)
         }
@@ -509,17 +509,17 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     let keyboard: Box<dyn std::io::Read + Send> = match &o.input {
         Some(path) => Box::new(std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?),
         // an interactive terminal gets cbreak mode: keys arrive as they are pressed
-        None if vcomp::term::stdin_is_tty() => Box::new(vcomp::term::TtyKeyboard::new()),
+        None if pebble::term::stdin_is_tty() => Box::new(pebble::term::TtyKeyboard::new()),
         None => Box::new(io::stdin()),
     };
     let mut cpu = Cpu::new(o.ram, keyboard, Box::new(io::stdout()));
-    if vcomp::elf::is_elf(&program) {
+    if pebble::elf::is_elf(&program) {
         cpu.load_elf(&program).map_err(|e| format!("{}: {e}", o.file))?;
     } else {
         cpu.load_image(&program)?;
     }
     if let Some(n) = o.steps_timer {
-        cpu.set_timebase(vcomp::bus::Timebase::Steps(n));
+        cpu.set_timebase(pebble::bus::Timebase::Steps(n));
     }
     if let Some(path) = &o.disk {
         cpu.attach_disk(Box::new(FileDisk::open_or_create(path, o.disk_size)?));

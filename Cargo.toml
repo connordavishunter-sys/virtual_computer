@@ -1,15 +1,15 @@
 [package]
-name = "vcomp"
+name = "pebble"
 version = "0.1.0"
 edition = "2021"
 description = "A 64-bit RISC-V (RV64IMAC, Sv39) virtual computer with a console, keyboard, timer, disk, sound and display"
 
 [lib]
-name = "vcomp"
+name = "pebble"
 path = "src/lib.rs"
 
 [[bin]]
-name = "vcomp"
+name = "pebble"
 path = "src/main.rs"
 
 # The conformance tests run tens of millions of guest instructions.

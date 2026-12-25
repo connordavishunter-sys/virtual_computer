@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::io::{Cursor, Write};
 use std::rc::Rc;
-use vcomp::audio::{note, tone, Audio, AudioSink, PipeSink, VecSink, WavSink};
-use vcomp::platform::*;
+use pebble::audio::{note, tone, Audio, AudioSink, PipeSink, VecSink, WavSink};
+use pebble::platform::*;
 
 /// One channel at full scale, after the mixer's gain.
 const POS: i16 = ((32767 * 3) >> 4) as i16;
@@ -232,13 +232,13 @@ fn a_wav_sink_writes_the_header_then_the_samples_little_endian() {
     sink.finish().unwrap();
     let b = cur.0.borrow().get_ref().clone();
     assert_eq!(b.len(), 44 + 8);
-    assert_eq!(&b[..44], &vcomp::audio::wav_header(8)[..]);
+    assert_eq!(&b[..44], &pebble::audio::wav_header(8)[..]);
     assert_eq!(&b[44..], &[1, 0, 0xfe, 0xff, 0x2c, 0x01, 0x00, 0x80]);
 }
 
 #[test]
 fn wav_bytes() {
-    let h = vcomp::audio::wav_header(1000);
+    let h = pebble::audio::wav_header(1000);
     assert_eq!(&h[0..4], b"RIFF");
     assert_eq!(u32::from_le_bytes(h[4..8].try_into().unwrap()), 1036);
     assert_eq!(&h[8..16], b"WAVEfmt ");
@@ -256,7 +256,7 @@ struct TempFile(std::path::PathBuf);
 
 impl TempFile {
     fn new(name: &str) -> TempFile {
-        TempFile(std::env::temp_dir().join(format!("vcomp-audio-{}-{name}", std::process::id())))
+        TempFile(std::env::temp_dir().join(format!("pebble-audio-{}-{name}", std::process::id())))
     }
     fn path(&self) -> &str {
         self.0.to_str().unwrap()

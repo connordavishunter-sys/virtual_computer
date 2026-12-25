@@ -1320,9 +1320,9 @@ impl<'a> Reader<'a> {
 /// The RAM size recorded in a snapshot, so a machine of the right size can be built for it.
 pub fn snapshot_ram_size(data: &[u8]) -> Result<usize, String> {
     let mut r = Reader(data);
-    let head = r.bytes(8).map_err(|_| "not a vcomp snapshot".to_string())?;
+    let head = r.bytes(8).map_err(|_| "not a pebble snapshot".to_string())?;
     if &head[..7] != SNAP_MAGIC || head[7] != SNAP_VERSION {
-        return Err("not a vcomp snapshot for this machine (an older format is not read)".to_string());
+        return Err("not a pebble snapshot for this machine (an older format is not read)".to_string());
     }
     usize::try_from(r.u64()?).map_err(|_| "snapshot RAM size is too large".to_string())
 }

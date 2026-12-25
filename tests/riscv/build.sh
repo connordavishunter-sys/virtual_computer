@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build every test program in this directory twice: bin/NAME.elf for vcomp and bin/NAME.qemu.elf
+# Build every test program in this directory twice: bin/NAME.elf for pebble and bin/NAME.qemu.elf
 # for QEMU's virt machine. Needs clang and lld. The results are committed, so the tests run
 # without them.
 set -e

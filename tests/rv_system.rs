@@ -5,7 +5,7 @@
 //! listed in `DIFFERENT`: places where this machine deliberately differs (it implements fewer
 //! optional bits than QEMU does).
 //!
-//! `VCOMP_BLESS=1 cargo test --test rv_system` rewrites the expected files from this machine's
+//! `PEBBLE_BLESS=1 cargo test --test rv_system` rewrites the expected files from this machine's
 //! output; check them against QEMU (the second test) before committing.
 
 mod common;
@@ -59,11 +59,11 @@ fn transcripts_are_as_expected() {
     for name in PROGRAMS {
         let got = golden(name, &mine(name));
         let path = dir().join(format!("expected/{name}.out"));
-        if std::env::var("VCOMP_BLESS").is_ok() {
+        if std::env::var("PEBBLE_BLESS").is_ok() {
             std::fs::write(&path, &got).unwrap();
             continue;
         }
-        let want = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("{} is missing (VCOMP_BLESS=1 makes it)", path.display()));
+        let want = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("{} is missing (PEBBLE_BLESS=1 makes it)", path.display()));
         if got != want {
             let at = got.lines().zip(want.lines()).position(|(a, b)| a != b).unwrap_or(0);
             panic!(
@@ -90,7 +90,7 @@ fn transcripts_match_qemu() {
         if a != b {
             let at = a.lines().zip(b.lines()).position(|(x, y)| x != y).unwrap_or(0);
             panic!(
-                "{name}: line {} differs from QEMU\n  vcomp: {}\n  qemu:  {}",
+                "{name}: line {} differs from QEMU\n  pebble: {}\n  qemu:  {}",
                 at + 1,
                 a.lines().nth(at).unwrap_or("(end)"),
                 b.lines().nth(at).unwrap_or("(end)")

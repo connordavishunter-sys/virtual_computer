@@ -1,4 +1,4 @@
-//! vcomp: a simple 64-bit virtual computer. A RISC-V (RV64IMAC, Sv39) CPU with a console,
+//! Pebble: a simple 64-bit virtual computer. A RISC-V (RV64IMAC, Sv39) CPU with a console,
 //! keyboard, timer, disk, sound and display.
 
 pub mod audio;

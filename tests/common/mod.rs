@@ -5,8 +5,8 @@
 use std::cell::RefCell;
 use std::io::{Cursor, Write};
 use std::rc::Rc;
-use vcomp::cpu::{Cpu, Fault};
-use vcomp::platform::*;
+use pebble::cpu::{Cpu, Fault};
+use pebble::platform::*;
 
 // ---- registers ----
 pub const ZERO: u32 = 0;
@@ -271,7 +271,7 @@ pub fn have_qemu() -> bool {
 pub fn run_qemu(elf: &[u8], tag: &str) -> Result<Vec<u8>, String> {
     let dir = std::env::temp_dir();
     let id = format!("{}-{tag}", std::process::id());
-    let (elf_path, out_path) = (dir.join(format!("vcomp-q-{id}.elf")), dir.join(format!("vcomp-q-{id}.out")));
+    let (elf_path, out_path) = (dir.join(format!("pebble-q-{id}.elf")), dir.join(format!("pebble-q-{id}.out")));
     std::fs::write(&elf_path, elf).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&out_path);
     let mut child = std::process::Command::new("qemu-system-riscv64")
@@ -324,7 +324,7 @@ pub fn run_elf(elf: &[u8], max_steps: u64) -> Result<Vec<u8>, String> {
 /// Where a program writes its output and how it stops, which differs between the two machines.
 #[derive(Clone, Copy)]
 pub enum Target {
-    Vcomp,
+    Pebble,
     Qemu,
 }
 
@@ -332,7 +332,7 @@ impl Target {
     /// Code that prints the low byte of `byte_reg`. Clobbers t6 (x31).
     pub fn putc(self, byte_reg: u32) -> Vec<u32> {
         let (base, off) = match self {
-            Target::Vcomp => (DEV_BASE + CON_OUT, 0),
+            Target::Pebble => (DEV_BASE + CON_OUT, 0),
             Target::Qemu => (0x1000_0000, 0),
         };
         let mut v = li(31, base);
@@ -342,7 +342,7 @@ impl Target {
     /// Code that stops the machine (exit code 0). Clobbers t5, t6.
     pub fn exit(self) -> Vec<u32> {
         let mut v = match self {
-            Target::Vcomp => {
+            Target::Pebble => {
                 let mut v = li(31, DEV_BASE + SYS_EXIT);
                 v.push(sd(31, ZERO, 0));
                 v

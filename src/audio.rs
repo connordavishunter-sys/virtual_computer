@@ -33,7 +33,7 @@ const MAX_CATCH_UP: u64 = RATE / 4;
 /// What decides how much has been played.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Clock {
-    /// The host's clock: 44100 samples per real second. What `vcomp run --audio` uses.
+    /// The host's clock: 44100 samples per real second. What `pebble run --audio` uses.
     Wall,
     /// The machine's own clock: one sample for every `n` steps (instructions) the CPU has taken.
     /// Deterministic, so a run is repeatable and independent of the host's speed.

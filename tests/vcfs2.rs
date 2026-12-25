@@ -1,12 +1,12 @@
 //! VCFS v2, host side (src/fs.rs): the format, every operation, `fsck`, `upgrade`, and the crash
 //! sweep that proves the ordering rules in docs/vcfs2.md.
 
-use vcomp::disk::Storage;
-use vcomp::fs::{
+use pebble::disk::Storage;
+use pebble::fs::{
     format_time, upgrade, valid_name, Entry, Fs, FsError, Report, F_DIR, F_EXEC, F_RO, FAT_END, FAT_FREE, FAT_RESERVED,
     MAGIC,
 };
-use vcomp::fs1;
+use pebble::fs1;
 
 const T: u64 = 1_000_000_000;
 

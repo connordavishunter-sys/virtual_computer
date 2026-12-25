@@ -1,3 +1,5 @@
+> Pebble was called `vcomp` when this was written. This is the README of the original machine (its own instruction set), kept for reference; nothing in this directory is built.
+
 # vcomp: a simple 64-bit virtual computer
 
 ```

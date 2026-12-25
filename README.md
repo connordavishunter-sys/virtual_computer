@@ -1,7 +1,7 @@
-# vcomp: a 64-bit RISC-V virtual computer
+# Pebble: a 64-bit RISC-V virtual computer
 
-vcomp emulates a RISC-V computer: **RV64IMAC** with Zicsr and Zifencei, machine, supervisor and user
-modes, **Sv39** paging, and the standard CLINT and PLIC. Around that sit vcomp's own small devices
+Pebble emulates a RISC-V computer: **RV64IMAC** with Zicsr and Zifencei, machine, supervisor and user
+modes, **Sv39** paging, and the standard CLINT and PLIC. Around that sit Pebble's own small devices
 (console, keyboard, disk, framebuffer, sound, timer), which kept their registers from the first
 version of the project and moved to a window in the address space.
 
@@ -10,14 +10,14 @@ against QEMU instruction by instruction (see "Testing").
 
 ```
 cargo build --release
-./target/release/vcomp run examples/riscv/hello.elf      # (build it first, see "Writing programs")
-./target/release/vcomp run prog.elf --trace              # every instruction and trap, to stderr
-echo hello | ./target/release/vcomp run echo.elf         # the keyboard reads stdin
-./target/release/vcomp run prog.elf --disk demo.img --disk-size 64K
-./target/release/vcomp run prog.elf --audio              # or --wav out.wav
-./target/release/vcomp run prog.elf --max-steps 1000000 --save a.vcs ; ./target/release/vcomp run prog.elf --restore a.vcs
-./target/release/vcomp disasm prog.bin                   # base 0x80000000
-./target/release/vcomp fs ls demo.img                    # the host side of the file system
+./target/release/pebble run examples/riscv/hello.elf      # (build it first, see "Writing programs")
+./target/release/pebble run prog.elf --trace              # every instruction and trap, to stderr
+echo hello | ./target/release/pebble run echo.elf         # the keyboard reads stdin
+./target/release/pebble run prog.elf --disk demo.img --disk-size 64K
+./target/release/pebble run prog.elf --audio              # or --wav out.wav
+./target/release/pebble run prog.elf --max-steps 1000000 --save a.vcs ; ./target/release/pebble run prog.elf --restore a.vcs
+./target/release/pebble disasm prog.bin                   # base 0x80000000
+./target/release/pebble fs ls demo.img                    # the host side of the file system
 cargo test
 ```
 
@@ -42,7 +42,7 @@ program that never installed a handler fails loudly instead of running off into 
 |---|---|
 | `0x0200_0000` | CLINT: `msip` +0, `mtimecmp` +0x4000, `mtime` +0xBFF8 |
 | `0x0C00_0000` | PLIC: source 1 = PIT, source 2 = keyboard. Contexts 0 (M) and 1 (S). Priority at 0, pending at 0x1000, enable at 0x2000 + 0x80 per context, threshold/claim at 0x200000 + 0x1000 per context |
-| `0x1100_0000` | the vcomp device window (`DEV_BASE`, 0x200 bytes) |
+| `0x1100_0000` | the Pebble device window (`DEV_BASE`, 0x200 bytes) |
 | `0x8000_0000` | RAM |
 
 The same layout as QEMU's `virt` machine for the CLINT, PLIC and RAM, so software written for it finds
@@ -81,9 +81,9 @@ restores it on exit; Ctrl-C arrives as a key, is caught by the reader, and exits
 ## Command line
 
 ```
-vcomp run PROG [options]       PROG is an ELF executable or a flat binary loaded at 0x80000000
-vcomp disasm PROG [--base A]   disassemble a flat binary
-vcomp fs ...                   the file system on a disk image (below)
+pebble run PROG [options]       PROG is an ELF executable or a flat binary loaded at 0x80000000
+pebble disasm PROG [--base A]   disassemble a flat binary
+pebble fs ...                   the file system on a disk image (below)
 ```
 
 `run` options: `--ram SIZE` (16M), `--trace`, `--input FILE`, `--disk FILE` with `--disk-size SIZE` to make
@@ -103,7 +103,7 @@ There is no assembler of our own yet; use LLVM. With clang and lld installed:
 ```
 cd examples/riscv
 clang --target=riscv64 -march=rv64imac -mabi=lp64 -nostdlib -static -fuse-ld=lld -Wl,-T,link.ld hello.S -o hello.elf
-../../target/release/vcomp run hello.elf          # hello from RISC-V
+../../target/release/pebble run hello.elf          # hello from RISC-V
 ```
 
 `link.ld` places the program at `0x8000_0000`. A C program needs a few lines of startup code to set up
@@ -112,7 +112,7 @@ a stack (the machine starts with `sp` at the top of RAM) and a trap vector; `tes
 
 ## File system
 A small file system (VCFS version 2) on the disk, so programs and data have names and directories instead
-of sector numbers. The host reads and writes it with `vcomp fs` (`src/fs.rs`). A guest-side implementation in assembly
+of sector numbers. The host reads and writes it with `pebble fs` (`src/fs.rs`). A guest-side implementation in assembly
 exists for the old machine (`legacy/examples/lib/fs.asm`, with the monitor and the Forth that used it);
 it is waiting to be ported, see "What is not here yet". The design and the reasons for it are in `docs/vcfs2.md`; this is the summary.
 
@@ -131,19 +131,19 @@ it is waiting to be ported, see "What is not here yet". The design and the reaso
 - Every change is **one sector write that commits it**, after the data is in place: a power cut can leak
   sectors, leave a chain longer than its size, or leave a stale `..`, but never a damaged file. `fsck` finds
   all of those, and the host's `check --fix` repairs them. A replacement needs room for both copies.
-- A version 1 disk is recognised and left alone; `vcomp fs upgrade OLD NEW` copies it into a new image.
+- A version 1 disk is recognised and left alone; `pebble fs upgrade OLD NEW` copies it into a new image.
 - Disks are not in snapshots, and neither are files.
 
 **From the host.**
 ```
-vcomp fs mkfs demo.img --size 64K          # format (--size makes the image)
-vcomp fs put demo.img prog.bin -x                        # stored as `prog.bin`; -x marks it executable
-vcomp fs mkdir demo.img /docs
-vcomp fs put demo.img notes.txt /docs                    # into a directory; anything else is stored as it is
-vcomp fs ls -l -R demo.img                               # flags (d x r), size, modified, name
-vcomp fs get demo.img /docs/notes.txt back.txt           # (OUT of - is stdout)
-vcomp fs mv demo.img /docs/notes.txt /notes.txt          # also: rm, rmdir, append, chmod +x|-x|+w|-w, touch, df
-vcomp fs check demo.img [--fix]                          # exit 1 if anything is wrong
+pebble fs mkfs demo.img --size 64K          # format (--size makes the image)
+pebble fs put demo.img prog.bin -x                        # stored as `prog.bin`; -x marks it executable
+pebble fs mkdir demo.img /docs
+pebble fs put demo.img notes.txt /docs                    # into a directory; anything else is stored as it is
+pebble fs ls -l -R demo.img                               # flags (d x r), size, modified, name
+pebble fs get demo.img /docs/notes.txt back.txt           # (OUT of - is stdout)
+pebble fs mv demo.img /docs/notes.txt /notes.txt          # also: rm, rmdir, append, chmod +x|-x|+w|-w, touch, df
+pebble fs check demo.img [--fix]                          # exit 1 if anything is wrong
 ```
 
 ## Testing
@@ -153,16 +153,16 @@ vcomp fs check demo.img [--fix]                          # exit 1 if anything is
 
 - `tests/rv_diff.rs`: random programs (ALU, M, atomics, loads and stores including misaligned ones,
   branches, CSR ops) run on both machines; every register and the scratch memory must agree.
-  Compressed instructions are mixed in. `VCOMP_DIFF_N=600` runs more, `VCOMP_DIFF_SEED=n` replays one.
+  Compressed instructions are mixed in. `PEBBLE_DIFF_N=600` runs more, `PEBBLE_DIFF_SEED=n` replays one.
 - `tests/rv_system.rs`: bare-metal C programs in `tests/riscv/` (CSRs, traps and delegation,
   interrupts, Sv39 with every combination of PTE flags, superpages, `A`/`D` updates, `MPRV`) print a
   transcript. It must match the checked-in `expected/*.out` and QEMU's output. The binaries are
   committed; `tests/riscv/build.sh` rebuilds them (needs clang and lld), and
-  `VCOMP_BLESS=1 cargo test --test rv_system` rewrites the expected files. Two of the programs are
+  `PEBBLE_BLESS=1 cargo test --test rv_system` rewrites the expected files. Two of the programs are
   about the C extension: `c.c` (mixed 2- and 4-byte code, links, an instruction that straddles a page
   or the end of RAM) and `cexh.c`, which runs **every one of the 49152 compressed encodings** alone in
   a known register state and prints what happened; only its digest is checked in.
-- Deliberate differences from QEMU (the transcripts skip those lines): vcomp implements fewer optional
+- Deliberate differences from QEMU (the transcripts skip those lines): Pebble implements fewer optional
   bits (`medeleg`, `mideleg`, `mie`, `mip` and `*counteren` masks, `marchid`), has no hypervisor, and
   its `mtimecmp` resets to "never". (Four `cexh` encodings jump into QEMU's PCI window, where a fetch
   reads all ones: an illegal instruction there, an access fault here.)

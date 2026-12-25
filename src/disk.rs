@@ -2,7 +2,7 @@
 //!
 //! The CPU talks to a [`Storage`]: a flat array of bytes that is read and written at byte
 //! offsets. The device only ever asks for whole 512-byte sectors, so a storage's usable size is
-//! its length rounded down to a whole number of sectors. [`FileDisk`] is the one `vcomp` uses
+//! its length rounded down to a whole number of sectors. [`FileDisk`] is the one `pebble` uses
 //! for `--disk`; tests and embedders can supply their own.
 
 use crate::platform::DISK_SECTOR_SIZE;

@@ -1,4 +1,4 @@
-// Runtime for the bare-metal test programs. They run on vcomp and on QEMU's virt machine, and
+// Runtime for the bare-metal test programs. They run on pebble and on QEMU's virt machine, and
 // print the same transcript on both (build.sh builds each twice, with and without -DQEMU).
 #ifndef RT_H
 #define RT_H
