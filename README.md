@@ -18,6 +18,8 @@ echo hello | ./target/release/vcomp run examples/echo.asm    # keyboard from std
 ./target/release/vcomp run examples/monitor.asm --disk demo.img --disk-size 64K   # a command line (see "Monitor")
 ./target/release/vcomp fs ls demo.img                                             # its files (see "File system")
 ./target/release/vcomp run examples/forth.asm                                    # a compiling Forth (see "Forth")
+./target/release/vcomp run examples/audio_demo.asm --audio                        # four channels of sound (see "Sound")
+./target/release/vcomp run examples/audio_demo.asm --wav demo.wav                 # ... or record it
 ./target/release/vcomp asm examples/hello.asm -o hello.bin --symbols
 ./target/release/vcomp disasm hello.bin   # base 0x100
 cargo test
@@ -116,11 +118,12 @@ reserved area: `0x00-0x7F` vector table, `0x80-0x8F` fault info, `0x90-0xFF` dev
 | `FB_WIDTH` | 0xE0 | read/write | framebuffer width in pixels, 1..=512 |
 | `FB_HEIGHT` | 0xE8 | read/write | framebuffer height in pixels, 1..=512 |
 | `FB_CTRL` | 0xF0 | read/write | bit 0 `FB_ENABLE`: show the framebuffer |
+| `AUDIO_CMD` | 0xF8 | read/write | write: RAM address of a sound command block, which runs at once; read: status of the last command (see Sound) |
 
 - Each register is an 8-byte slot. Access it at the **start** of the slot with any width
   (`ld8`/`st8` ... `ld64`/`st64`). Any other access inside the window (misaligned, or straddling
   the edge) is a memory fault (vector 2). Reading a write-only register gives 0; writing a
-  read-only or unused slot is ignored.
+  read-only slot is ignored.
 - Keys come from stdin (or `--input FILE`) and queue up in order. You can poll `KBD_STATUS` in a
   loop (`examples/echo.asm`) or use the interrupt (`examples/echo_irq.asm`).
 - **Keyboard interrupt.** Set `KBD_IRQ_EN` in `KBD_CTRL` (and `ei`) to get `VEC_KBD` whenever a
@@ -188,6 +191,96 @@ no interrupt), and the result is written back into the block:
 - `examples/lib/disk.asm` has `disk_read`, `disk_write` and `disk_capacity` routines that build the
   block for you; `examples/disk_demo.asm` is a boot counter kept on the disk.
 - Embedding: `Cpu::attach_disk(Box<dyn vcomp::disk::Storage>)`; `FileDisk` is the file-backed one.
+
+## Sound
+Four channels, each a ring of 2048 notes, mixed to mono 16-bit samples at 44.1 kHz. A note is 4 bytes:
+a 16-bit **tone** and a 16-bit **duration**.
+
+```
+tone:      bits 15-14 instrument        00 triangle   01 square   10 sawtooth   11 noise
+           bits 13-12 reserved (keep them 0)
+           bits 11-0  frequency in Hz   0 is a rest (silence); for noise it is how fast the noise changes
+duration:  samples at 44100 a second (at most 65535, which is 1.49 s; queue a tone twice for longer);
+           a note of duration 0 is skipped
+```
+
+The guest sends a **buffer of up to 32 KiB in RAM, split into four 8 KiB sections**: section `c` holds
+the notes for channel `c` (up to 2048 of them). The device appends them to the channels' rings, then
+plays each ring in order, one note after another, with the four channels sounding at once. Each channel
+can use any instrument from note to note. A channel's phase carries over from one note to the next, so
+a long tone written as several notes is seamless. Each channel is mixed at 3/16 of full scale, so four
+at their peaks cannot clip.
+
+Like the disk, it is one register and a command block in RAM: fill in the block, then store its address
+to `AUDIO_CMD` (`0xF8`). The command runs at once and the results are written back into the block;
+loading `AUDIO_CMD` gives the last status.
+
+| Offset | Field | |
+|---|---|---|
+| +0 | `AUDIO_D_OP` | in: `AUDIO_INFO` (0, just report), `AUDIO_PLAY` (1), `AUDIO_STOP` (2) |
+| +8 | `AUDIO_D_STATUS` | out: `AUDIO_OK` or an error (below) |
+| +16 | `AUDIO_D_ADDR` | in (`PLAY`): RAM address of the buffer; section `c` is at `ADDR + 8192 * c` |
+| +24 | `AUDIO_D_COUNT` | in (`PLAY`): four words, the number of notes to queue from sections 0 to 3 |
+| +56 | `AUDIO_D_FREE` | out: four words, free note slots in each ring |
+| +88 | `AUDIO_D_BUSY` | out: bit `c` is set while channel `c` is sounding or has notes queued |
+
+The block is 96 bytes (`AUDIO_BLOCK_SIZE`). Errors: `AUDIO_E_OP` (1, unknown operation), `AUDIO_E_COUNT` (2,
+more than 2048 notes in a section), `AUDIO_E_RAM` (3, a section with notes is not all inside RAM; a section
+with a count of 0 can be anywhere), `AUDIO_E_FULL` (4, a ring has too little room). **`PLAY` is all or
+nothing**: if any ring is too full, nothing is queued, and a failed command changes nothing. `STOP` silences
+everything and empties the rings. A block that is not entirely inside RAM is a memory fault.
+
+**Keeping a ring fed.** The notes leave a ring as they play, so a program longer than 2048 notes per channel
+checks `AUDIO_D_FREE` (an `AUDIO_INFO` command refreshes it) and queues the next piece when there is room;
+`AUDIO_D_BUSY` tells it when everything has finished.
+
+**Time.** The device has no thread: the CPU lets it catch up every 1024 steps, while it sleeps in `wfi`,
+and before every sound command. By default time is the host's clock (44100 samples per real second); the
+notes the guest queues are consumed at that rate whether or not anything is listening, so a program sees the
+same free space with or without `--audio`. If the host stalls (the debugger paused it) the device does not
+race to catch up. For tests there is a deterministic clock, `Cpu::set_audio_clock(Clock::Steps(n))`: one
+sample for every `n` instructions.
+
+**Output.** Nothing is heard unless you ask for it:
+- `--audio` plays through the host's player: the first of `paplay`, `pw-cat`, `aplay` or `ffplay` that is installed.
+  It starts about 60 ms ahead of the clock so the player does not run dry.
+- `--wav FILE` writes a 16-bit mono 44.1 kHz WAV file. The file starts at the first note (not at power-on) and
+  silence fills the gaps after that.
+- Both can be given. They work with `vcomp run` and `vcomp tui`. **When the program ends, the notes still queued
+  are played out**, so a program can queue a song and exit (with `--wav` that is instant; with `--audio` it
+  takes as long as the song). A halted TUI machine keeps playing the same way.
+- Sound is not part of a snapshot: restoring one stops it.
+
+**Writing sound programs.** `examples/lib/notes.asm` (include it at the top) names the instruments (`TRI SQR SAW NSE`),
+durations at 150 beats a minute (`S E Q DQ H DH`: 100 ms, 200 ms, 400 ms, ...) and pitches (`C3` ... `C6`, `REST`),
+and has a `note pitch, instrument, samples` macro that writes one note, and `notes_count rd, first, end` that counts
+them. `examples/lib/audio.asm` (include it after the main code) has `audio_play` (`r1` = buffer, `r2`..`r5` = the
+four counts), `audio_stop`, `audio_busy` and `audio_wait`. Sections must sit 8 KiB apart, which `.align 8192` does:
+
+```
+        .include "lib/notes.asm"
+        li      r1, song
+        notes_count r2, melody, melody_end
+        li      r3, 0                   ; nothing on channels 1 to 3
+        li      r4, 0
+        li      r5, 0
+        call    audio_play              ; r1 = AUDIO_OK
+        halt
+        .include "lib/audio.asm"
+        .data
+        .align  8192
+song:
+melody: note    C4, SQR, Q
+        note    E4, SQR, Q
+        note    G4, SQR, H
+melody_end:
+```
+
+`examples/audio_demo.asm` is a four-channel tune (Ode to Joy on the square wave, a triangle bass, a sawtooth
+arpeggio and noise drums). From Forth, `examples/forth/music.fs` has `NOTE ( ch hz instrument samples -- )`,
+`REST`, `PLAY`, `STOP`, `BUSY` and `WAIT`, and a `DEMO`:
+`vcomp fs put demo.img examples/forth/music.fs`, then `include music.fs` and `demo` (run with `--audio`).
+The tests are in `tests/audio.rs`.
 
 ## File system
 A small file system on the disk, so programs and data have names instead of sector numbers. The
@@ -492,7 +585,8 @@ the console has already printed are not included.
   checks that the two halves of a run make the same output as the whole.
 - The format starts with the magic `VCSNAP\0` and a version byte (now 2: the disk's last status was
   added at the end). Version 1 files still load; files from a newer version or that are damaged
-  are refused and change nothing. The contents of an attached disk are not stored (see Disk).
+  are refused and change nothing. The contents of an attached disk are not stored (see Disk), and neither
+  is the sound device: restoring a snapshot stops whatever was playing (see Sound).
 
 The TUI is the default `tui` cargo feature (it pulls in `ratatui`). `cargo build
 --no-default-features` gives the original dependency-free emulator.

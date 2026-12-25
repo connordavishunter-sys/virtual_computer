@@ -260,6 +260,77 @@ pub const DISK_E_OP: u64 = 4;
 /// Status: the host failed to read or write the image.
 pub const DISK_E_IO: u64 = 5;
 
+// ---- Sound ----
+//
+// Four channels, each a ring of 2048 notes (8 KiB), mixed to mono 16-bit samples at 44.1 kHz. Like
+// the disk it is driven by one register and a command block in RAM: fill in the block, then store
+// its RAM address to `AUDIO_CMD`. The command runs at once; the result is written back into the
+// block. Loading `AUDIO_CMD` gives the status of the last command (0 before any).
+//
+// A note is 4 bytes, little-endian: a 16-bit tone, then a 16-bit duration in samples (1/44100 s;
+// 0 is skipped). The low 12 bits of the tone are the frequency in Hz (0 is a rest); bits 12-13
+// are reserved (keep them 0); the top two bits pick the instrument.
+//
+// `AUDIO_PLAY` takes a buffer of up to 32 KiB split into four 8 KiB sections, one per channel,
+// and appends each section's first `count` notes to that channel's ring. The device plays each
+// ring in order, one note after another, and the channels in parallel. It is all or nothing: if
+// any ring lacks room, nothing is queued and the status is `AUDIO_E_FULL`.
+//
+//   +0   AUDIO_D_OP     in:  AUDIO_INFO, AUDIO_PLAY or AUDIO_STOP
+//   +8   AUDIO_D_STATUS out: AUDIO_OK or an AUDIO_E_* error
+//   +16  AUDIO_D_ADDR   in:  RAM address of the buffer (AUDIO_PLAY)
+//   +24  AUDIO_D_COUNT  in:  4 words: notes to queue from section 0, 1, 2, 3 (AUDIO_PLAY)
+//   +56  AUDIO_D_FREE   out: 4 words: free note slots in each ring
+//   +88  AUDIO_D_BUSY   out: bit c is set while channel c is sounding or has notes queued
+//
+// A block that is not entirely inside RAM is a memory fault. Every other problem is reported in
+// the status, and a failed command queues nothing.
+
+/// Write: RAM address of a command block; running it is the effect. Read: last status.
+pub const AUDIO_CMD: u64 = 0xF8;
+/// Samples per second.
+pub const AUDIO_SAMPLE_RATE: u64 = 44_100;
+pub const AUDIO_CHANNELS: u64 = 4;
+/// Bytes per note.
+pub const AUDIO_NOTE_SIZE: u64 = 4;
+/// Bytes per channel section of the buffer, and per ring.
+pub const AUDIO_SECTION_SIZE: u64 = 8192;
+/// Notes a ring holds.
+pub const AUDIO_RING_NOTES: u64 = 2048;
+/// Bytes in a whole buffer: four sections.
+pub const AUDIO_BUFFER_SIZE: u64 = 32768;
+/// Size of the command block in bytes.
+pub const AUDIO_BLOCK_SIZE: u64 = 96;
+pub const AUDIO_D_OP: u64 = 0;
+pub const AUDIO_D_STATUS: u64 = 8;
+pub const AUDIO_D_ADDR: u64 = 16;
+pub const AUDIO_D_COUNT: u64 = 24;
+pub const AUDIO_D_FREE: u64 = 56;
+pub const AUDIO_D_BUSY: u64 = 88;
+/// Operation: just report the free space and which channels are busy.
+pub const AUDIO_INFO: u64 = 0;
+/// Operation: queue notes.
+pub const AUDIO_PLAY: u64 = 1;
+/// Operation: silence everything and empty all four rings.
+pub const AUDIO_STOP: u64 = 2;
+/// Status: done.
+pub const AUDIO_OK: u64 = 0;
+/// Status: unknown operation.
+pub const AUDIO_E_OP: u64 = 1;
+/// Status: a section holds more than 2048 notes.
+pub const AUDIO_E_COUNT: u64 = 2;
+/// Status: a section is not all inside RAM.
+pub const AUDIO_E_RAM: u64 = 3;
+/// Status: a ring has too little room for its notes.
+pub const AUDIO_E_FULL: u64 = 4;
+/// Tone bits 0-11: the frequency in Hz.
+pub const AUDIO_FREQ_MASK: u64 = 0x0FFF;
+/// Tone bits 14-15: the instrument.
+pub const AUDIO_TRIANGLE: u64 = 0x0000;
+pub const AUDIO_SQUARE: u64 = 0x4000;
+pub const AUDIO_SAW: u64 = 0x8000;
+pub const AUDIO_NOISE: u64 = 0xC000;
+
 /// `KBD_CTRL` bit 0: raise `VEC_KBD` while a key is waiting or the input has closed.
 pub const KBD_IRQ_EN: u64 = 1;
 /// `KBD_STATUS` bit 0: a key is waiting.

@@ -1036,8 +1036,7 @@ fn device_registers_are_not_ram() {
         li r5, 0x1234
         st64 [r0 + KBD_DATA], r5        ; writes to read-only registers are ignored
         ld64 r6, [r0 + KBD_STATUS]      ; (no input in this test: EOF or nothing yet)
-        st64 [r0 + 0xF8], r5            ; unused slot in the window: ignored
-        ld64 r7, [r0 + 0xF8]
+        ld64 r7, [r0 + KBD_DATA]
         halt"#;
     let o = run(src);
     assert_eq!(o.result, Ok(0));

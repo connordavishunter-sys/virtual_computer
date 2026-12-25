@@ -25,6 +25,8 @@ RUN OPTIONS:
   --disk FILE        attach FILE as the guest's disk (512-byte sectors; changes are written to it)
   --disk-size SIZE   create FILE with this size if it does not exist (e.g. 64K, 10M); if it does
                      exist the size must match
+  --audio            play the sound device through the host's player (paplay, pw-cat, aplay or ffplay)
+  --wav FILE         write the sound device's output to FILE (16-bit mono 44.1 kHz WAV); with --audio, both
   --max-steps N      stop after N steps
   --dump             print registers when the program ends
   --restore FILE     start from a snapshot (still needs the program, for its labels)
@@ -42,8 +44,8 @@ FS: a tiny file system on a disk image; the monitor reads and writes the same on
 TUI: a full-screen view of console, registers, disassembly, memory and the framebuffer. It starts
 paused at the entry point (--run starts it running). Tab switches between the guest console and
 the debugger keys (the footer lists them); :save and :load take snapshots. Needs the default
-`tui` feature. Takes --ram, --break, --max-steps, --restore, --disk and --disk-size, but not
---trace/--debug/--input.
+`tui` feature. Takes --ram, --break, --max-steps, --restore, --disk, --disk-size, --audio and --wav,
+but not --trace/--debug/--input.
 
 Guest output goes to stdout; trace and debugger output go to stderr. The guest keyboard reads
 stdin (a terminal is put in cbreak mode on first use; Ctrl-C quits with status 130), except
@@ -339,6 +341,7 @@ fn cmd_tui(args: &[String]) -> Result<i32, String> {
         restore,
         snapshot_path,
         disk: o.disk.clone(),
+        audio: o.audio.clone(),
     })
 }
 
@@ -363,6 +366,7 @@ struct RunOpts {
     ram_set: bool,
     disk: Option<String>,
     disk_size: Option<u64>,
+    audio: vcomp::audio::AudioOpts,
 }
 
 fn parse_run(args: &[String]) -> Result<RunOpts, String> {
@@ -380,6 +384,7 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
         ram_set: false,
         disk: None,
         disk_size: None,
+        audio: Default::default(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -398,6 +403,8 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
                 o.max_steps = Some(v.parse().map_err(|_| format!("invalid step count '{v}'"))?);
             }
             "--dump" => o.dump = true,
+            "--audio" => o.audio.play = true,
+            "--wav" => o.audio.wav = Some(it.next().ok_or("--wav needs a file")?.clone()),
             "--disk" => o.disk = Some(it.next().ok_or("--disk needs a file")?.clone()),
             "--disk-size" => {
                 let v = it.next().ok_or("--disk-size needs a size")?;
@@ -453,6 +460,9 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
     if let Some(path) = &o.disk {
         cpu.attach_disk(Box::new(FileDisk::open_or_create(path, o.disk_size)?));
     }
+    for sink in o.audio.sinks()? {
+        cpu.attach_audio(sink);
+    }
     if let Some(snap) = &restore {
         cpu.load_state(snap)?;
     }
@@ -475,6 +485,10 @@ fn cmd_run(args: &[String]) -> Result<i32, String> {
         }
     };
     s.cpu.flush();
+    // let the notes still queued play out (a WAV file gets its header, a player is waited for)
+    for problem in s.cpu.audio_finish() {
+        eprintln!("{problem}");
+    }
     if let Some(path) = &o.save {
         std::fs::write(path, s.cpu.save_state()).map_err(|e| format!("{path}: {e}"))?;
         eprintln!("snapshot written to {path}");

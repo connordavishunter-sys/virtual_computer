@@ -215,3 +215,50 @@ fn the_monitor_runs_a_program_from_a_disk_image_made_on_the_host() {
     assert!(out.contains("disk: 0x10 sectors of 512 bytes"), "{out}");
     assert!(out.contains("> run 1\nhello from the disk!\n> quit 5\n"), "{out}");
 }
+
+#[test]
+fn wav_records_what_the_sound_device_played() {
+    let path = std::env::temp_dir().join(format!("vcomp-cli-{}.wav", std::process::id()));
+    let o = vcomp(&["run", "examples/audio_demo.asm", "--wav", path.to_str().unwrap()]);
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(stdout(&o), "queueing four channels... done\n");
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    let data = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+    assert_eq!(data, 2 * 16 * 17640, "sixteen quarter notes of 16-bit samples: the notes still queued when the program ended were played out");
+    assert_eq!(bytes.len(), 44 + data);
+    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize, 36 + data);
+}
+
+#[test]
+fn audio_options_are_checked() {
+    let o = vcomp(&["run", "examples/hello.asm", "--wav"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--wav needs a file"));
+    let o = vcomp(&["run", "examples/hello.asm", "--wav", "/nonexistent-dir/x.wav"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("/nonexistent-dir/x.wav"));
+    // with no player installed, --audio says what to install instead of running silently
+    let o = Command::new(env!("CARGO_BIN_EXE_vcomp"))
+        .args(["run", "examples/hello.asm", "--audio"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("paplay") && err.contains("--wav"), "{err}");
+    assert_eq!(stdout(&o), "", "it did not run the program");
+}
+
+#[test]
+fn a_program_that_never_touches_the_sound_device_leaves_no_wav_data() {
+    let path = std::env::temp_dir().join(format!("vcomp-cli-quiet-{}.wav", std::process::id()));
+    let o = vcomp(&["run", "examples/hello.asm", "--wav", path.to_str().unwrap()]);
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(o.status.success());
+    assert_eq!(bytes.len(), 44, "just the header: silence before the first note is not recorded");
+}

@@ -17,7 +17,7 @@ use ratatui::Frame;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,8 @@ pub struct Config {
     pub snapshot_path: String,
     /// A disk image to attach (it must already exist; `r` reset reattaches it with its contents).
     pub disk: Option<String>,
+    /// Where the sound device's output goes (`--audio`, `--wav`).
+    pub audio: crate::audio::AudioOpts,
 }
 
 /// Resolve a label or numeric address.
@@ -223,6 +225,9 @@ impl Machine {
         if let Some(path) = &cfg.disk {
             cpu.attach_disk(Box::new(crate::disk::FileDisk::open(path)?));
         }
+        for sink in cfg.audio.sinks()? {
+            cpu.attach_audio(sink);
+        }
         if let (true, Some(snap)) = (restore, &cfg.restore) {
             cpu.load_state(snap)?;
         }
@@ -380,9 +385,16 @@ impl Machine {
         loop {
             let mut cmds = Vec::new();
             if self.state != RunState::Running {
-                match rx.recv() {
+                // while stopped the machine's sound hardware still plays out what it was given
+                match rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(c) => cmds.push(c),
-                    Err(_) => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if self.finished() {
+                            self.cpu.audio_tick();
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
             // clear the wake flag *before* draining: the UI sends a command and then sets it, so
@@ -1134,6 +1146,7 @@ mod tests {
             restore: None,
             snapshot_path: "unused.vcs".to_string(),
             disk: None,
+            audio: Default::default(),
         }
     }
 

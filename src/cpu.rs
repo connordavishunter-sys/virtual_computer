@@ -7,8 +7,12 @@ use crate::isa::{
     KBD_STATUS, MMIO_BASE, MMIO_END, SYS_EXIT, VEC_KBD, FB_BASE, FB_CTRL, FB_ENABLE, FB_HEIGHT,
     FB_MAX_DIM, FB_WIDTH, DISK_BLOCK_SIZE, DISK_CMD, DISK_D_ADDR, DISK_D_CAPACITY, DISK_D_COUNT,
     DISK_D_OP, DISK_D_SECTOR, DISK_D_STATUS, DISK_E_IO, DISK_E_NODISK, DISK_E_OP, DISK_E_RAM,
-    DISK_E_RANGE, DISK_INFO, DISK_OK, DISK_READ, DISK_SECTOR_SIZE, DISK_WRITE,
+    DISK_E_RANGE, DISK_INFO, DISK_OK, DISK_READ, DISK_SECTOR_SIZE, DISK_WRITE, AUDIO_BLOCK_SIZE,
+    AUDIO_CHANNELS, AUDIO_CMD, AUDIO_D_ADDR, AUDIO_D_BUSY, AUDIO_D_COUNT, AUDIO_D_FREE, AUDIO_D_OP,
+    AUDIO_D_STATUS, AUDIO_E_COUNT, AUDIO_E_FULL, AUDIO_E_OP, AUDIO_E_RAM, AUDIO_INFO, AUDIO_NOTE_SIZE,
+    AUDIO_OK, AUDIO_PLAY, AUDIO_RING_NOTES, AUDIO_SECTION_SIZE, AUDIO_STOP,
 };
+use crate::audio::{Audio, AudioSink, Clock};
 use crate::disk::Storage;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -96,6 +100,9 @@ pub struct Cpu {
     disk: Option<Box<dyn Storage>>,
     /// Status of the last disk command (what `DISK_CMD` reads as).
     disk_status: u64,
+    audio: Audio,
+    /// Status of the last sound command (what `AUDIO_CMD` reads as).
+    audio_status: u64,
     wake: Arc<AtomicBool>,
     out: Box<dyn Write>,
 }
@@ -238,6 +245,8 @@ impl Cpu {
             fb: FbRegs::default(),
             disk: None,
             disk_status: 0,
+            audio: Audio::new(),
+            audio_status: 0,
             wake: Arc::new(AtomicBool::new(false)),
             out,
         }
@@ -247,6 +256,34 @@ impl Cpu {
     /// machine: it is not part of a snapshot, and it survives `load_state`.
     pub fn attach_disk(&mut self, disk: Box<dyn Storage>) {
         self.disk = Some(disk);
+    }
+
+    /// Send the sound device's output to `sink` (a WAV file, a player, a buffer). Without a sink the
+    /// device still keeps time and accepts notes; they just go nowhere. The sinks are outside the
+    /// machine: they are not part of a snapshot.
+    pub fn attach_audio(&mut self, sink: Box<dyn AudioSink>) {
+        self.audio.add_sink(sink);
+    }
+
+    /// Choose what times the sound device (default: [`Clock::Wall`], the host's clock).
+    pub fn set_audio_clock(&mut self, clock: Clock) {
+        self.audio.set_clock(clock);
+    }
+
+    /// Let the sound device catch up with its clock. The CPU does this by itself while it runs; a
+    /// host whose CPU has stopped (halted, or paused) calls it to let queued notes play out.
+    pub fn audio_tick(&mut self) {
+        self.audio.sync(self.steps);
+    }
+
+    /// Play out everything queued, close the sinks, and return any problems they reported.
+    pub fn audio_finish(&mut self) -> Vec<String> {
+        self.audio.finish()
+    }
+
+    /// The sound device, for a host that wants to look at it.
+    pub fn audio(&self) -> &Audio {
+        &self.audio
     }
 
     /// Detach and return the disk, if there is one.
@@ -353,6 +390,7 @@ impl Cpu {
             KBD_DATA => self.kbd.take(),
             KBD_CTRL => self.kbd_ctrl,
             DISK_CMD => self.disk_status,
+            AUDIO_CMD => self.audio_status,
             FB_BASE => self.fb.base,
             FB_WIDTH => self.fb.width,
             FB_HEIGHT => self.fb.height,
@@ -380,6 +418,7 @@ impl Cpu {
             FB_HEIGHT => self.fb.height = v,
             FB_CTRL => self.fb.ctrl = v & FB_ENABLE,
             DISK_CMD => self.disk_command(v)?,
+            AUDIO_CMD => self.audio_command(v)?,
             KBD_CTRL => {
                 self.kbd_ctrl = v & KBD_IRQ_EN;
                 if self.kbd_ctrl != 0 {
@@ -404,6 +443,64 @@ impl Cpu {
         self.write(block + DISK_D_CAPACITY, 8, capacity)?;
         self.disk_status = status;
         Ok(())
+    }
+
+    /// Run the sound command whose block is at `block` (see `AUDIO_CMD`). A block that is not
+    /// inside RAM faults; every other failure becomes the status.
+    fn audio_command(&mut self, block: u64) -> Result<(), Fault> {
+        self.range(block, AUDIO_BLOCK_SIZE)?;
+        self.audio.sync(self.steps);
+        let field = |s: &Cpu, off: u64| s.read(block + off, 8);
+        let op = field(self, AUDIO_D_OP)?;
+        let addr = field(self, AUDIO_D_ADDR)?;
+        let mut counts = [0u64; AUDIO_CHANNELS as usize];
+        for (c, n) in counts.iter_mut().enumerate() {
+            *n = field(self, AUDIO_D_COUNT + 8 * c as u64)?;
+        }
+        let status = self.audio_execute(op, addr, counts);
+        self.write(block + AUDIO_D_STATUS, 8, status)?;
+        for c in 0..AUDIO_CHANNELS as usize {
+            self.write(block + AUDIO_D_FREE + 8 * c as u64, 8, self.audio.free(c) as u64)?;
+        }
+        self.write(block + AUDIO_D_BUSY, 8, self.audio.busy_mask())?;
+        self.audio_status = status;
+        Ok(())
+    }
+
+    /// Do one sound command and return its status. Checks everything before queuing anything.
+    fn audio_execute(&mut self, op: u64, addr: u64, counts: [u64; AUDIO_CHANNELS as usize]) -> u64 {
+        match op {
+            AUDIO_INFO => AUDIO_OK,
+            AUDIO_STOP => {
+                self.audio.stop();
+                AUDIO_OK
+            }
+            AUDIO_PLAY => {
+                if counts.iter().any(|&n| n > AUDIO_RING_NOTES) {
+                    return AUDIO_E_COUNT;
+                }
+                let mut spans: [std::ops::Range<usize>; AUDIO_CHANNELS as usize] = std::array::from_fn(|_| 0..0);
+                for (c, &n) in counts.iter().enumerate() {
+                    if n == 0 {
+                        continue; // nothing to read: its section need not be in RAM
+                    }
+                    let start = addr.checked_add(c as u64 * AUDIO_SECTION_SIZE);
+                    match start.and_then(|s| self.range(s, n * AUDIO_NOTE_SIZE).ok()) {
+                        Some(r) => spans[c] = r,
+                        None => return AUDIO_E_RAM,
+                    }
+                }
+                if counts.iter().enumerate().any(|(c, &n)| n > self.audio.free(c) as u64) {
+                    return AUDIO_E_FULL;
+                }
+                for (c, span) in spans.iter().enumerate() {
+                    let notes = self.mem[span.clone()].as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b));
+                    self.audio.queue(c, notes);
+                }
+                AUDIO_OK
+            }
+            _ => AUDIO_E_OP,
+        }
     }
 
     /// Do one disk command and return its status. Checks everything before touching anything.
@@ -501,6 +598,7 @@ impl Cpu {
     fn wfi(&mut self) -> Result<(), Fault> {
         loop {
             self.poll_pit();
+            self.audio.sync(self.steps);
             let kbd_enabled = self.kbd_ctrl & KBD_IRQ_EN != 0;
             if kbd_enabled {
                 self.kbd.poll();
@@ -665,6 +763,7 @@ impl Cpu {
         self.steps += 1;
         if self.steps & (POLL_INTERVAL - 1) == 0 {
             self.poll_pit();
+            self.audio.sync(self.steps);
             if self.kbd_ctrl & KBD_IRQ_EN != 0 {
                 self.kbd.poll();
             }
@@ -1006,6 +1105,9 @@ impl Cpu {
         self.kbd_ctrl = p.kbd_ctrl;
         self.fb = p.fb;
         self.disk_status = p.disk_status;
+        // sound is not part of a snapshot: whatever was playing stops
+        self.audio.stop();
+        self.audio_status = 0;
         if self.kbd_ctrl & KBD_IRQ_EN != 0 {
             self.kbd.poll();
         }

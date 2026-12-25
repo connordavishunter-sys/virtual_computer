@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::io::{Cursor, Write};
 use std::rc::Rc;
 use vcomp::asm::{assemble_file, Assembled};
+use vcomp::audio::{Clock, VecSink};
 use vcomp::cpu::Cpu;
 use vcomp::disk::Storage;
 use vcomp::fs::Fs;
@@ -45,6 +46,7 @@ struct Run {
     out: String,
     cpu: Cpu,
     asm: Assembled,
+    heard: Rc<RefCell<Vec<i16>>>,
     result: Result<i32, vcomp::cpu::Fault>,
 }
 
@@ -62,10 +64,13 @@ fn run_with(input: &str, disk: Option<Vec<u8>>) -> Run {
     if let Some(d) = disk {
         cpu.attach_disk(Box::new(Shared(Rc::new(RefCell::new(d)))));
     }
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    cpu.attach_audio(Box::new(VecSink(heard.clone())));
+    cpu.set_audio_clock(Clock::Steps(8));
     cpu.load_image(&asm.image).unwrap();
     let result = cpu.run(400_000_000);
     let out = String::from_utf8_lossy(&out.0.borrow()).to_string();
-    Run { out, cpu, asm, result }
+    Run { out, cpu, asm, heard, result }
 }
 
 fn run(input: &str) -> Run {
@@ -738,4 +743,46 @@ fn the_prelude_is_what_the_image_embeds() {
     let start = a.symbols["prelude"] as usize - 0x100;
     assert_eq!(&a.image[start..start + prelude.len()], &prelude[..]);
     assert_eq!(a.symbols["prelude_end"] as usize - a.symbols["prelude"] as usize, prelude.len());
+}
+
+#[test]
+fn forth_can_play_music() {
+    let music = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/forth/music.fs")).unwrap();
+    let src = [
+        "include music.fs",
+        "0 440 square 4410 note  0 880 square 4410 note  1 220 triangle 8820 note  2 5 rest",
+        "play .",
+        "busy .",
+        "counts @ . counts cell+ @ . counts 2 cells + @ .",
+        "demo",
+        "stop busy .",
+    ];
+    let mut r = run_with(&(src.join("\n") + "\n"), Some(disk_with(&[("music.fs", &music)])));
+    assert_eq!(r.result, Ok(0), "{}", r.out);
+    let t = r.out.strip_prefix(BANNER).unwrap().to_string();
+    assert!(t.contains("play .\n0  ok\n"), "the song is accepted: {t}");
+    assert!(t.contains("busy .\n3  ok\n"), "channels 0 and 1 are sounding (channel 2 has only a rest... which counts too): {t}");
+    assert!(t.contains("counts @ . counts cell+ @ . counts 2 cells + @ .\n2 1 1  ok\n"), "{t}");
+    assert!(t.contains("demo\n0  ok\n"), "{t}");
+    assert!(t.ends_with("stop busy .\n0  ok\n"), "{t}");
+    r.cpu.audio_finish();
+    // the first song: channel 0 = A4 then A5 (4410 samples each), channel 1 = A3 triangle (8820): 8820 samples
+    let h = r.heard.borrow();
+    assert!(!h.is_empty() && h.iter().any(|&s| s != 0));
+}
+
+#[test]
+fn forth_writes_notes_in_the_devices_format() {
+    // NOTE stores a 16-bit tone (Hz + instrument) and a 16-bit duration, little-endian, in the channel's section
+    let music = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/forth/music.fs")).unwrap();
+    let src = [
+        "include music.fs",
+        "3 1000 noise 700 note  3 0 sawtooth 65535 note  3 100 triangle 1 note",
+        ": bytes ( n -- ) 0 ?do song section 3 * + i + c@ . loop ;",
+        "12 bytes",
+    ];
+    let r = run_with(&(src.join("\n") + "\n"), Some(disk_with(&[("music.fs", &music)])));
+    assert_eq!(r.result, Ok(0), "{}", r.out);
+    // 1000 + 0xC000 = 0xC3E8, 700 = 0x02BC; 0x8000, 65535; 100, 1
+    assert!(r.out.contains("12 bytes\n232 195 188 2 0 128 255 255 100 0 1 0  ok\n"), "{}", r.out);
 }

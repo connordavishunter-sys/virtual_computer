@@ -8,7 +8,8 @@
 //! vector table entries; trap n is `VEC_TRAP0 + 8*n`), `FAULT_ARG`, `FAULT_VEC`, and the device
 //! registers `CON_OUT CON_DEC CON_UDEC CON_HEX KBD_STATUS KBD_DATA KBD_CTRL SYS_EXIT` plus the
 //! `KBD_READY`, `KBD_EOF` and `KBD_IRQ_EN` bits, and the disk's `DISK_CMD`, `DISK_D_*` block
-//! offsets, `DISK_INFO/READ/WRITE` operations and `DISK_OK`/`DISK_E_*` statuses.
+//! offsets, `DISK_INFO/READ/WRITE` operations and `DISK_OK`/`DISK_E_*` statuses, and the sound
+//! device's `AUDIO_*` names (register, block offsets, operations, statuses and the instrument bits).
 //!
 //! Syntax summary:
 //!
@@ -56,7 +57,7 @@ use crate::isa::{
     KBD_CTRL, KBD_DATA, KBD_EOF, KBD_IRQ_EN, KBD_READY, KBD_STATUS, SYS_EXIT, VEC_KBD, FB_BASE, FB_CTRL,
     FB_ENABLE, FB_HEIGHT, FB_WIDTH, DISK_CMD, DISK_D_ADDR, DISK_D_CAPACITY, DISK_D_COUNT, DISK_D_OP,
     DISK_D_SECTOR, DISK_D_STATUS, DISK_E_IO, DISK_E_NODISK, DISK_E_OP, DISK_E_RAM, DISK_E_RANGE,
-    DISK_INFO, DISK_OK, DISK_READ, DISK_SECTOR_SIZE, DISK_WRITE,
+    DISK_INFO, DISK_OK, DISK_READ, DISK_SECTOR_SIZE, DISK_WRITE, AUDIO_CMD, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, AUDIO_NOTE_SIZE, AUDIO_SECTION_SIZE, AUDIO_RING_NOTES, AUDIO_BUFFER_SIZE, AUDIO_BLOCK_SIZE, AUDIO_D_OP, AUDIO_D_STATUS, AUDIO_D_ADDR, AUDIO_D_COUNT, AUDIO_D_FREE, AUDIO_D_BUSY, AUDIO_INFO, AUDIO_PLAY, AUDIO_STOP, AUDIO_OK, AUDIO_E_OP, AUDIO_E_COUNT, AUDIO_E_RAM, AUDIO_E_FULL, AUDIO_FREQ_MASK, AUDIO_TRIANGLE, AUDIO_SQUARE, AUDIO_SAW, AUDIO_NOISE,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -503,6 +504,33 @@ impl Parser {
             ("DISK_E_RAM", DISK_E_RAM),
             ("DISK_E_OP", DISK_E_OP),
             ("DISK_E_IO", DISK_E_IO),
+            ("AUDIO_CMD", AUDIO_CMD),
+            ("AUDIO_SAMPLE_RATE", AUDIO_SAMPLE_RATE),
+            ("AUDIO_CHANNELS", AUDIO_CHANNELS),
+            ("AUDIO_NOTE_SIZE", AUDIO_NOTE_SIZE),
+            ("AUDIO_SECTION_SIZE", AUDIO_SECTION_SIZE),
+            ("AUDIO_RING_NOTES", AUDIO_RING_NOTES),
+            ("AUDIO_BUFFER_SIZE", AUDIO_BUFFER_SIZE),
+            ("AUDIO_BLOCK_SIZE", AUDIO_BLOCK_SIZE),
+            ("AUDIO_D_OP", AUDIO_D_OP),
+            ("AUDIO_D_STATUS", AUDIO_D_STATUS),
+            ("AUDIO_D_ADDR", AUDIO_D_ADDR),
+            ("AUDIO_D_COUNT", AUDIO_D_COUNT),
+            ("AUDIO_D_FREE", AUDIO_D_FREE),
+            ("AUDIO_D_BUSY", AUDIO_D_BUSY),
+            ("AUDIO_INFO", AUDIO_INFO),
+            ("AUDIO_PLAY", AUDIO_PLAY),
+            ("AUDIO_STOP", AUDIO_STOP),
+            ("AUDIO_OK", AUDIO_OK),
+            ("AUDIO_E_OP", AUDIO_E_OP),
+            ("AUDIO_E_COUNT", AUDIO_E_COUNT),
+            ("AUDIO_E_RAM", AUDIO_E_RAM),
+            ("AUDIO_E_FULL", AUDIO_E_FULL),
+            ("AUDIO_FREQ_MASK", AUDIO_FREQ_MASK),
+            ("AUDIO_TRIANGLE", AUDIO_TRIANGLE),
+            ("AUDIO_SQUARE", AUDIO_SQUARE),
+            ("AUDIO_SAW", AUDIO_SAW),
+            ("AUDIO_NOISE", AUDIO_NOISE),
         ];
         Parser {
             stmts: Vec::new(),

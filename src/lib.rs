@@ -1,5 +1,6 @@
 //! vcomp: a simple 64-bit virtual computer.
 pub mod asm;
+pub mod audio;
 pub mod cpu;
 pub mod disasm;
 pub mod disk;
