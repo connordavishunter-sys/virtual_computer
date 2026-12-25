@@ -191,10 +191,11 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         snap.trap.clone()
     };
     let name = app.program.as_ref().map_or("", |p| p.name.as_str());
+    let sound = sound_tag(app, snap);
     let right = if snap.state == RunState::Running && app.mips > 0.0 {
-        format!("{name}  {:.1} MIPS ", app.mips)
+        format!("{sound}{name}  {:.1} MIPS ", app.mips)
     } else {
-        format!("{name}  {} steps ", snap.steps)
+        format!("{sound}{name}  {} steps ", snap.steps)
     };
     let rw = (right.chars().count() as u16).min(area.width / 2);
     let left_w = area.width.saturating_sub(rw) as usize;
@@ -204,6 +205,17 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     ]);
     f.render_widget(Paragraph::new(line), area);
     f.render_widget(Paragraph::new(fit(&right, rw as usize)).style(DIM), Rect::new(area.right() - rw, area.y, rw, 1));
+}
+
+/// "♪ ALSA default 80%  " while the machine's sound goes somewhere (and how often it has stuttered).
+fn sound_tag(app: &App, snap: &super::machine::Snapshot) -> String {
+    if snap.sound.is_empty() {
+        return String::new();
+    }
+    let vol = app.volume_now();
+    let level = if vol == 0 { "muted".to_string() } else { format!("{vol}%") };
+    let gaps = if snap.sound_glitches > 0 { format!(", {} gaps", snap.sound_glitches) } else { String::new() };
+    format!("♪ {} {level}{gaps}  ", snap.sound)
 }
 
 fn draw_hint(f: &mut Frame, app: &App, area: Rect) {

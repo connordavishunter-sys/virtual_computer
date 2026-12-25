@@ -164,6 +164,9 @@ pub struct Bus {
     pub disk_status: u64,
     pub audio: Audio,
     pub audio_status: u64,
+    pub pcm_status: u64,
+    pub pcm_ctrl: u64,
+    pub pcm_water: u64,
     pub pit_period_ms: u64,
     pub pit_next: Option<Instant>,
     pub pit_pending: bool,
@@ -193,6 +196,9 @@ impl Bus {
             disk_status: 0,
             audio: Audio::new(),
             audio_status: 0,
+            pcm_status: 0,
+            pcm_ctrl: 0,
+            pcm_water: 0,
             pit_period_ms: 0,
             pit_next: None,
             pit_pending: false,
@@ -304,7 +310,21 @@ impl Bus {
         if self.kbd_ctrl & KBD_IRQ_EN != 0 && self.kbd.irq_line() {
             l |= 1 << IRQ_KBD;
         }
+        if self.pcm_irq_line() {
+            l |= 1 << IRQ_PCM;
+        }
         l
+    }
+
+    /// The sound stream's interrupt: enabled, and the queue is at or below its low-water mark.
+    fn pcm_irq_line(&self) -> bool {
+        self.pcm_ctrl & PCM_IRQ_EN != 0 && self.audio.pcm_queued() as u64 <= self.pcm_water
+    }
+
+    /// Whether a guest sleeping in `wfi` may be waiting for the sound stream to run low (which
+    /// takes the clock to run, so not with the instruction-counting one).
+    pub fn pcm_wakes_wfi(&self) -> bool {
+        self.pcm_ctrl & PCM_IRQ_EN != 0 && self.audio.is_wall_clock()
     }
 
     /// The interrupt-pending bits the hardware drives: MSIP, MTIP, SEIP (PLIC context 1) and MEIP
@@ -313,6 +333,9 @@ impl Bus {
         self.poll_pit();
         if self.kbd_ctrl & KBD_IRQ_EN != 0 {
             self.kbd.poll();
+        }
+        if self.pcm_ctrl & PCM_IRQ_EN != 0 {
+            self.audio.sync(self.steps); // the queue only drains when the sound is played
         }
         let lines = self.irq_lines();
         let mut m = 0;
@@ -397,6 +420,9 @@ impl Bus {
                 KBD_CTRL => self.kbd_ctrl,
                 DISK_CMD => self.disk_status,
                 AUDIO_CMD => self.audio_status,
+                PCM_CMD => self.pcm_status,
+                PCM_CTRL => self.pcm_ctrl,
+                PCM_WATER => self.pcm_water,
                 FB_BASE => self.fb.base,
                 FB_WIDTH => self.fb.width,
                 FB_HEIGHT => self.fb.height,
@@ -466,6 +492,9 @@ impl Bus {
                 FB_CTRL => self.fb.ctrl = v & FB_ENABLE,
                 DISK_CMD => self.disk_command(v)?,
                 AUDIO_CMD => self.audio_command(v)?,
+                PCM_CMD => self.pcm_command(v)?,
+                PCM_CTRL => self.pcm_ctrl = v & PCM_IRQ_EN,
+                PCM_WATER => self.pcm_water = v.min(PCM_CAPACITY),
                 PIT_PERIOD => self.set_pit(v),
                 PIT_STATUS => self.pit_pending = false,
                 KBD_CTRL => {
@@ -603,6 +632,40 @@ impl Bus {
         let busy = self.audio.busy_mask();
         self.store(block + AUDIO_D_BUSY, 8, busy)?;
         self.audio_status = status;
+        Ok(())
+    }
+
+    /// Run the sound stream command whose block is at `block` (see `PCM_CMD`).
+    fn pcm_command(&mut self, block: u64) -> Result<(), ()> {
+        self.ram_range(block, PCM_BLOCK_SIZE).ok_or(())?;
+        self.audio.sync(self.steps);
+        let op = self.load(block + PCM_D_OP, 8)?;
+        let addr = self.load(block + PCM_D_ADDR, 8)?;
+        let count = self.load(block + PCM_D_COUNT, 8)?;
+        let mut written = 0;
+        let status = match op {
+            PCM_INFO => PCM_OK,
+            PCM_STOP => {
+                self.audio.pcm_flush();
+                PCM_OK
+            }
+            PCM_WRITE if count > PCM_CAPACITY => PCM_E_COUNT,
+            PCM_WRITE => match self.ram_range(addr, count * 2) {
+                // only what fits is read, so the rest of the buffer need not be anywhere
+                None => PCM_E_RAM,
+                Some(r) => {
+                    written = self.audio.pcm_push(&self.ram[r]) as u64;
+                    PCM_OK
+                }
+            },
+            _ => PCM_E_OP,
+        };
+        self.store(block + PCM_D_STATUS, 8, status)?;
+        self.store(block + PCM_D_WRITTEN, 8, written)?;
+        self.store(block + PCM_D_FREE, 8, self.audio.pcm_free() as u64)?;
+        self.store(block + PCM_D_QUEUED, 8, self.audio.pcm_queued() as u64)?;
+        self.store(block + PCM_D_UNDERRUNS, 8, self.audio.pcm_underruns())?;
+        self.pcm_status = status;
         Ok(())
     }
 

@@ -12,11 +12,14 @@
 
 use crate::platform::{
     AUDIO_CHANNELS, AUDIO_FREQ_MASK, AUDIO_RING_NOTES, AUDIO_SAMPLE_RATE, AUDIO_SQUARE, AUDIO_SAW,
-    AUDIO_TRIANGLE,
+    AUDIO_TRIANGLE, PCM_CAPACITY,
 };
+use std::collections::VecDeque;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::time::Instant;
+use std::sync::atomic::AtomicU8;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const CHANNELS: usize = AUDIO_CHANNELS as usize;
 const RING: usize = AUDIO_RING_NOTES as usize;
@@ -24,11 +27,22 @@ const RATE: u64 = AUDIO_SAMPLE_RATE;
 
 /// Samples rendered per chunk.
 const CHUNK: usize = 2048;
-/// Real-time playback runs this far ahead of the clock, so the player never starves (60 ms).
-const LEAD_FRAMES: u64 = RATE * 60 / 1000;
+/// How far ahead of the clock real-time playback runs when no sink asks for something else (60 ms).
+/// It is the margin that keeps a player from starving, and it is also the delay between a note
+/// being queued and the first of it being heard, so a sink with its own buffer can ask for less.
+const DEFAULT_LEAD_MS: u32 = 60;
 /// If the wall clock has run this far ahead of playback (the host was suspended, or sat in the
 /// debugger), the machine was not running: carry on from here instead of racing to catch up.
 const MAX_CATCH_UP: u64 = RATE / 4;
+
+/// How loud the live output is, as a percentage (0 to 100). Shared, so an interface can change it
+/// while the sound plays. It does not touch what goes to a WAV file.
+pub type Volume = Arc<AtomicU8>;
+
+/// A volume at full.
+pub fn full_volume() -> Volume {
+    Arc::new(AtomicU8::new(100))
+}
 
 /// What decides how much has been played.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +58,19 @@ pub enum Clock {
 pub trait AudioSink {
     /// Mono samples at 44.1 kHz.
     fn write(&mut self, samples: &[i16]) -> io::Result<()>;
+    /// How far ahead of the wall clock this sink wants to be fed, in milliseconds (the smallest
+    /// wish among the sinks wins). `None` takes the default.
+    fn lead_ms(&self) -> Option<u32> {
+        None
+    }
+    /// What this sink is, for the interface ("wav out.wav", "ALSA default").
+    fn describe(&self) -> String {
+        String::new()
+    }
+    /// Times this sink could not keep up (a gap in the sound, or samples thrown away).
+    fn glitches(&self) -> u64 {
+        0
+    }
     /// No more samples are coming: finish the file, or wait for the player.
     fn finish(&mut self) -> io::Result<()> {
         Ok(())
@@ -65,6 +92,14 @@ pub struct Audio {
     /// Wall time zero corresponds to this many samples of machine time (it moves when the host stalls).
     wall_base: i64,
     scratch: Vec<i16>,
+    /// Real-time playback runs this many samples ahead of the wall clock.
+    lead: u64,
+    /// Samples the guest streamed in (see `PCM_CMD`), waiting to be played.
+    pcm: VecDeque<i16>,
+    /// The stream has had data and has not yet run dry.
+    pcm_playing: bool,
+    /// Times the stream ran dry while playing.
+    pcm_underruns: u64,
 }
 
 impl Default for Audio {
@@ -87,6 +122,10 @@ impl Audio {
             wall_origin: Instant::now(),
             wall_base: 0,
             scratch: vec![0; CHUNK],
+            lead: RATE * DEFAULT_LEAD_MS as u64 / 1000,
+            pcm: VecDeque::new(),
+            pcm_playing: false,
+            pcm_underruns: 0,
         }
     }
 
@@ -102,6 +141,28 @@ impl Audio {
 
     pub fn add_sink(&mut self, sink: Box<dyn AudioSink>) {
         self.sinks.push(sink);
+        self.set_lead();
+    }
+
+    /// The lead is the smallest one any sink asks for.
+    fn set_lead(&mut self) {
+        let ms = self.sinks.iter().filter_map(|s| s.lead_ms()).min().unwrap_or(DEFAULT_LEAD_MS);
+        self.lead = RATE * ms as u64 / 1000;
+    }
+
+    /// Descriptions of the sinks that are still attached.
+    pub fn outputs(&self) -> Vec<String> {
+        self.sinks.iter().map(|s| s.describe()).filter(|d| !d.is_empty()).collect()
+    }
+
+    /// Gaps and dropped samples the sinks have had so far.
+    pub fn glitches(&self) -> u64 {
+        self.sinks.iter().map(|s| s.glitches()).sum()
+    }
+
+    /// Milliseconds of sound between the clock and what the sinks have been given.
+    pub fn lead_ms(&self) -> u64 {
+        (self.lead * 1000 + RATE / 2) / RATE
     }
 
     /// Problems the sinks had (a player that quit, a full disk). A sink that fails is dropped.
@@ -119,9 +180,11 @@ impl Audio {
         self.rings[ch].len
     }
 
-    /// Bit `c` is set while channel `c` is sounding or has notes queued.
+    /// Bit `c` is set while channel `c` is sounding or has notes queued; bit 4 while streamed
+    /// samples are waiting to be played.
     pub fn busy_mask(&self) -> u64 {
-        (0..CHANNELS).filter(|&c| self.channel_busy(c)).fold(0, |m, c| m | 1 << c)
+        let notes = (0..CHANNELS).filter(|&c| self.channel_busy(c)).fold(0, |m, c| m | 1 << c);
+        notes | (!self.pcm.is_empty() as u64) << CHANNELS
     }
 
     fn channel_busy(&self, c: usize) -> bool {
@@ -141,7 +204,57 @@ impl Audio {
         self.started = true;
     }
 
-    /// Silence everything now and empty the rings.
+    /// Free room in the stream, in samples.
+    pub fn pcm_free(&self) -> usize {
+        PCM_CAPACITY as usize - self.pcm.len()
+    }
+
+    /// Streamed samples waiting to be played.
+    pub fn pcm_queued(&self) -> usize {
+        self.pcm.len()
+    }
+
+    /// How many times the stream ran dry while it was playing.
+    pub fn pcm_underruns(&self) -> u64 {
+        self.pcm_underruns
+    }
+
+    /// Append streamed samples (16-bit little-endian, mono, 44.1 kHz) and return how many fit.
+    pub fn pcm_push(&mut self, bytes: &[u8]) -> usize {
+        let n = (bytes.len() / 2).min(self.pcm_free());
+        self.pcm.extend(bytes.as_chunks::<2>().0.iter().take(n).map(|b| i16::from_le_bytes(*b)));
+        if n > 0 {
+            self.pcm_playing = true;
+            self.started = true;
+        }
+        n
+    }
+
+    /// Drop the streamed samples that have not been played.
+    pub fn pcm_flush(&mut self) {
+        self.pcm.clear();
+        self.pcm_playing = false;
+    }
+
+    /// How long until the stream holds `water` samples or fewer (zero if it already does).
+    pub fn until_pcm_at_most(&self, water: usize) -> Duration {
+        let frames = self.pcm.len().saturating_sub(water) as u64;
+        Duration::from_micros(frames * 1_000_000 / RATE)
+    }
+
+    /// Whether time passes by itself (the wall clock) rather than with the instruction count.
+    pub fn is_wall_clock(&self) -> bool {
+        self.clock == Clock::Wall
+    }
+
+    /// Back to power-on: silence, empty rings, empty stream, counters at zero.
+    pub fn reset(&mut self) {
+        self.stop();
+        self.pcm_flush();
+        self.pcm_underruns = 0;
+    }
+
+    /// Silence the notes now and empty the rings. (The stream is separate: see `pcm_flush`.)
     pub fn stop(&mut self) {
         for r in &mut self.rings {
             r.len = 0;
@@ -172,9 +285,24 @@ impl Audio {
                 sum += self.voices[c].sample(&mut self.rings[c]);
             }
             // each channel at 3/16 of full scale (-14 dB), so four at their peaks cannot clip
-            *s = ((sum * 3) >> 4) as i16;
+            let notes = (sum * 3) >> 4;
+            // the stream is added at full scale; the sum is clipped, like any mixer
+            *s = (notes + self.next_pcm()).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         }
         used
+    }
+
+    /// The next streamed sample, or silence (counting an underrun if the stream was playing).
+    fn next_pcm(&mut self) -> i32 {
+        match self.pcm.pop_front() {
+            Some(v) => v as i32,
+            None => {
+                if std::mem::replace(&mut self.pcm_playing, false) {
+                    self.pcm_underruns += 1;
+                }
+                0
+            }
+        }
     }
 
     /// Play whatever time has passed. `steps` is the CPU's step count (for [`Clock::Steps`]).
@@ -198,12 +326,14 @@ impl Audio {
             Clock::Wall => {
                 let nanos = self.wall_origin.elapsed().as_nanos();
                 let real = (nanos * RATE as u128 / 1_000_000_000) as i64;
-                let mut target = self.wall_base + real + LEAD_FRAMES as i64;
+                // with nobody listening there is nothing to keep fed, so no head start
+                let lead = if self.sinks.is_empty() { 0 } else { self.lead as i64 };
+                let mut target = self.wall_base + real + lead;
                 let behind = target - self.elapsed as i64;
-                if behind > (LEAD_FRAMES + MAX_CATCH_UP) as i64 {
+                if behind > lead + MAX_CATCH_UP as i64 {
                     // the host stalled: the machine did not run, so its time did not pass
-                    self.wall_base -= behind - LEAD_FRAMES as i64;
-                    target = self.elapsed as i64 + LEAD_FRAMES as i64;
+                    self.wall_base -= behind - lead;
+                    target = self.elapsed as i64 + lead;
                 }
                 target.max(0) as u64
             }
@@ -412,6 +542,10 @@ impl<W: Write + Seek> WavSink<W> {
 }
 
 impl<W: Write + Seek> AudioSink for WavSink<W> {
+    fn describe(&self) -> String {
+        "WAV file".to_string()
+    }
+
     fn write(&mut self, samples: &[i16]) -> io::Result<()> {
         let mut bytes = Vec::with_capacity(samples.len() * 2);
         for s in samples {
@@ -453,6 +587,7 @@ pub fn wav_header(data: u32) -> [u8; 44] {
 
 /// Pipes raw samples (16-bit little-endian, mono, 44100 Hz) into another program's stdin.
 pub struct PipeSink {
+    program: String,
     child: Child,
     stdin: Option<ChildStdin>,
 }
@@ -466,7 +601,7 @@ impl PipeSink {
             .stderr(Stdio::null())
             .spawn()?;
         let stdin = child.stdin.take();
-        Ok(PipeSink { child, stdin })
+        Ok(PipeSink { program: program.to_string(), child, stdin })
     }
 
     /// Start whichever of the usual Linux players is installed.
@@ -494,6 +629,10 @@ impl PipeSink {
 }
 
 impl AudioSink for PipeSink {
+    fn describe(&self) -> String {
+        format!("{} (player)", self.program)
+    }
+
     fn write(&mut self, samples: &[i16]) -> io::Result<()> {
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the player has finished"));
@@ -517,12 +656,20 @@ impl Drop for PipeSink {
 }
 
 /// Where the command line wants sound to go.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AudioOpts {
     /// `--audio`: play through the host's sound system.
     pub play: bool,
     /// `--wav FILE`: also (or instead) write a WAV file.
     pub wav: Option<String>,
+    /// How loud the live output is. Cloning the options shares it.
+    pub volume: Volume,
+}
+
+impl Default for AudioOpts {
+    fn default() -> AudioOpts {
+        AudioOpts { play: false, wav: None, volume: full_volume() }
+    }
 }
 
 impl AudioOpts {
@@ -533,8 +680,64 @@ impl AudioOpts {
             v.push(Box::new(WavSink::create(path).map_err(|e| format!("{path}: {e}"))?));
         }
         if self.play {
-            v.push(Box::new(PipeSink::player()?));
+            v.push(self.live()?);
         }
         Ok(v)
+    }
+
+    /// The live output: ALSA directly, which has the least delay, else whichever player program
+    /// is installed. `PEBBLE_AUDIO=alsa` or `=player` insists on one of them.
+    fn live(&self) -> Result<Box<dyn AudioSink>, String> {
+        let want = std::env::var("PEBBLE_AUDIO").unwrap_or_default();
+        let alsa = want != "player";
+        let player = want != "alsa";
+        let mut why = String::new();
+        if alsa {
+            match crate::alsa::LiveSink::open(self.volume.clone()) {
+                Ok(s) => return Ok(Box::new(s)),
+                Err(e) => why = e,
+            }
+        }
+        if player {
+            match PipeSink::player() {
+                Ok(p) => return Ok(Box::new(VolumeSink { inner: p, volume: self.volume.clone() })),
+                Err(e) if why.is_empty() => return Err(e),
+                Err(e) => return Err(format!("{why}; {e}")),
+            }
+        }
+        Err(why)
+    }
+}
+
+/// Scales what goes to another sink by a volume that can change.
+struct VolumeSink<S: AudioSink> {
+    inner: S,
+    volume: Volume,
+}
+
+impl<S: AudioSink> AudioSink for VolumeSink<S> {
+    fn write(&mut self, samples: &[i16]) -> io::Result<()> {
+        let gain = self.volume.load(std::sync::atomic::Ordering::Relaxed).min(100) as i32;
+        if gain == 100 {
+            return self.inner.write(samples);
+        }
+        let scaled: Vec<i16> = samples.iter().map(|&s| (s as i32 * gain / 100) as i16).collect();
+        self.inner.write(&scaled)
+    }
+
+    fn lead_ms(&self) -> Option<u32> {
+        self.inner.lead_ms()
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn glitches(&self) -> u64 {
+        self.inner.glitches()
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.inner.finish()
     }
 }

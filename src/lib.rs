@@ -2,6 +2,7 @@
 //! keyboard, timer, disk, sound and display. [`tui`] is the full-screen terminal interface (the only
 //! part that uses a dependency); everything else is the standard library alone.
 
+pub mod alsa;
 pub mod audio;
 pub mod bus;
 pub mod cpu;

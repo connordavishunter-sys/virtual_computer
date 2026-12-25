@@ -36,10 +36,6 @@ fn tmp(name: &str) -> PathBuf {
     d
 }
 
-fn config_file() -> PathBuf {
-    Settings::config_path().unwrap()
-}
-
 /// Print "hi", then echo every key that is typed.
 fn echo_program() -> Vec<u8> {
     bytes(&[
@@ -67,7 +63,7 @@ fn settings_for(dir: &Path, autorun: bool) -> Settings {
 fn app_with(dir: &Path, autorun: bool) -> App {
     let prog = dir.join("echo.bin");
     std::fs::write(&prog, echo_program()).unwrap();
-    App::new(Launch { settings: settings_for(dir, autorun), program: Some(prog.to_string_lossy().into_owned()), restore: None }).unwrap()
+    App::new(Launch { settings: settings_for(dir, autorun), program: Some(prog.to_string_lossy().into_owned()), restore: None, config: Some(dir.join("config")) }).unwrap()
 }
 
 fn empty_app(dir: &Path) -> App {
@@ -500,7 +496,7 @@ fn the_settings_dialog_checks_values_applies_them_and_remembers_them() {
     wait(&mut app, "the bigger machine", |a| a.snap.as_ref().is_some_and(|s| s.ram == 32 << 20));
     assert_eq!(app.settings.ram, "32M");
     assert!(app.msg.contains("restarted"), "{}", app.msg);
-    let saved = std::fs::read_to_string(config_file()).unwrap();
+    let saved = std::fs::read_to_string(dir.join("config")).unwrap();
     assert!(saved.contains("ram=32M"), "{saved}");
     // clicking toggles a yes/no field and the timer choice; Cancel throws the changes away
     app.do_action(Action::Settings);
@@ -601,6 +597,7 @@ fn snapshots_are_saved_and_loaded_from_the_file_menu() {
         settings: settings_for(&dir, false),
         program: Some(prog.to_string_lossy().into_owned()),
         restore: Some(dir.join("state.snap").to_string_lossy().into_owned()),
+        config: Some(dir.join("config")),
     })
     .unwrap();
     wait(&mut again, "the first frame", |a| a.snap.as_ref().is_some_and(|s| s.steps > 100));
@@ -652,7 +649,7 @@ fn the_console_wraps_scrolls_and_handles_carriage_control() {
 
 #[test]
 fn settings_round_trip_through_their_file_and_say_what_needs_a_restart() {
-    let s = Settings { ram: "64M".into(), steps_timer: true, steps_per_tick: "10".into(), disk: "/x/d.img".into(), audio_play: true, wav: "/x/o.wav".into(), autorun: true, snapshot: "s.snap".into(), last_dir: "/x".into(), disk_size: "2M".into() };
+    let s = Settings { ram: "64M".into(), steps_timer: true, steps_per_tick: "10".into(), disk: "/x/d.img".into(), audio_play: true, volume: "35".into(), wav: "/x/o.wav".into(), autorun: true, snapshot: "s.snap".into(), last_dir: "/x".into(), disk_size: "2M".into() };
     assert_eq!(Settings::parse(&s.to_text()), s);
     assert_eq!(Settings::parse("garbage\nram = 8M\nunknown=1"), Settings { ram: "8M".into(), ..Settings::default() });
     let base = Settings::default();
@@ -660,6 +657,11 @@ fn settings_round_trip_through_their_file_and_say_what_needs_a_restart() {
     assert!(base.needs_restart(&Settings { ram: "32M".into(), ..base.clone() }));
     assert!(base.needs_restart(&Settings { steps_timer: true, ..base.clone() }));
     assert!(base.needs_restart(&Settings { audio_play: true, ..base.clone() }));
+    assert!(!base.needs_restart(&Settings { volume: "20".into(), ..base.clone() }), "the volume changes while it runs");
+    assert_eq!(Settings { volume: " 20% ".into(), ..base.clone() }.volume_percent(), Ok(20));
+    for bad in ["101", "-1", "loud", ""] {
+        assert!(Settings { volume: bad.into(), ..base.clone() }.validate().unwrap_err().contains("Volume"), "{bad}");
+    }
     // what is not valid is said so
     assert!(Settings { ram: "1K".into(), ..base.clone() }.validate().unwrap_err().contains("4096"));
     assert!(Settings { steps_timer: true, steps_per_tick: "0".into(), ..base.clone() }.validate().is_err());
@@ -685,7 +687,7 @@ fn an_elf_program_shows_its_labels_in_the_disassembly() {
     let dir = tmp("elf");
     let prog = dir.join("p.elf");
     std::fs::write(&prog, elf(RAM_BASE, &echo_program())).unwrap();
-    let mut app = App::new(Launch { settings: settings_for(&dir, true), program: Some(prog.to_string_lossy().into_owned()), restore: None }).unwrap();
+    let mut app = App::new(Launch { settings: settings_for(&dir, true), program: Some(prog.to_string_lossy().into_owned()), restore: None, config: Some(dir.join("config")) }).unwrap();
     wait(&mut app, "hi", |a| a.console.text() == "hi");
     assert!(has(&screen(&mut app), "beq"), "the loop the program is in");
 }
@@ -933,7 +935,7 @@ fn the_real_program_takes_and_gives_back_the_terminal() {
 fn an_elf_with_symbols_shows_labels_and_names_the_program_counter() {
     let dir = tmp("symbols");
     let elf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/riscv/bin/traps.elf");
-    let mut app = App::new(Launch { settings: settings_for(&dir, false), program: Some(elf_path.to_string_lossy().into_owned()), restore: None }).unwrap();
+    let mut app = App::new(Launch { settings: settings_for(&dir, false), program: Some(elf_path.to_string_lossy().into_owned()), restore: None, config: Some(dir.join("config")) }).unwrap();
     wait(&mut app, "the first frame", |a| a.snap.is_some());
     assert!(!app.symbols.is_empty(), "the ELF's symbol table was read");
     // the entry point is a symbol, so the program counter is exactly on one: this used to crash
@@ -952,4 +954,119 @@ fn an_elf_with_symbols_shows_labels_and_names_the_program_counter() {
     let target = app.symbols.lookup(&name).unwrap();
     assert_eq!(app.eval_address(&name), Ok(target));
     assert_eq!(app.eval_address(&format!("{name}+4")), Ok(target + 4));
+}
+
+// ------------------------------------------------------------------ sound
+
+/// An interface whose sound goes to a WAV file (so nothing is played), already running.
+fn app_with_sound(dir: &Path) -> App {
+    let prog = dir.join("echo.bin");
+    std::fs::write(&prog, echo_program()).unwrap();
+    let settings = Settings { wav: dir.join("out.wav").to_string_lossy().into_owned(), ..settings_for(dir, false) };
+    App::new(Launch { settings, program: Some(prog.to_string_lossy().into_owned()), restore: None, config: Some(dir.join("config")) }).unwrap()
+}
+
+#[test]
+fn the_status_line_says_where_the_sound_goes_and_how_loud() {
+    let dir = tmp("sound-status");
+    let mut quiet = app_with(&dir, false);
+    wait(&mut quiet, "the first frame", |a| a.snap.is_some());
+    assert!(!has(&screen(&mut quiet), "♪"), "no sound output, no marker");
+    let mut app = app_with_sound(&dir);
+    wait(&mut app, "the first frame", |a| a.snap.as_ref().is_some_and(|s| !s.sound.is_empty()));
+    let s = screen(&mut app);
+    assert!(has(&s, "♪ WAV file 100%"), "{s}");
+    app.do_action(Action::Mute);
+    assert!(has(&screen(&mut app), "♪ WAV file muted"));
+}
+
+#[test]
+fn the_volume_changes_from_the_menu_and_is_kept() {
+    let dir = tmp("volume");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    assert_eq!(app.volume_now(), 100);
+    // the Machine menu offers it, by mouse like everything else
+    click_menu_item(&mut app, "Machine", "Volume down");
+    assert_eq!(app.volume_now(), 90);
+    assert_eq!(app.msg, "volume 90%");
+    click_menu_item(&mut app, "Machine", "Volume down");
+    click_menu_item(&mut app, "Machine", "Volume down");
+    assert_eq!(app.volume_now(), 70);
+    assert!(std::fs::read_to_string(dir.join("config")).unwrap().contains("volume=70"), "kept for next time");
+    app.do_action(Action::VolumeUp);
+    assert_eq!(app.volume_now(), 80);
+    // at the ends it stops
+    for _ in 0..5 {
+        app.do_action(Action::VolumeUp);
+    }
+    assert_eq!(app.volume_now(), 100);
+    for _ in 0..12 {
+        app.do_action(Action::VolumeDown);
+    }
+    assert_eq!(app.volume_now(), 0);
+    // mute and unmute go back to where it was
+    app.do_action(Action::VolumeUp);
+    app.do_action(Action::VolumeUp);
+    app.do_action(Action::VolumeUp);
+    assert_eq!(app.volume_now(), 30);
+    assert!(!app.checked(Action::Mute));
+    app.do_action(Action::Mute);
+    assert_eq!(app.volume_now(), 0);
+    assert!(app.checked(Action::Mute));
+    app.do_action(Action::Mute);
+    assert_eq!(app.volume_now(), 30);
+}
+
+/// Open `menu` by clicking its title and click `item` in it.
+fn click_menu_item(app: &mut App, menu: &str, item: &str) {
+    let mi = MENUS.iter().position(|m| m.title == menu).unwrap();
+    let ii = MENUS[mi].items.iter().position(|i| i.label == item).unwrap();
+    screen(app);
+    click_hit(app, Hit::MenuTitle(mi));
+    screen(app);
+    click_hit(app, Hit::MenuItem(mi, ii));
+}
+
+#[test]
+fn the_volume_in_the_settings_dialog_applies_at_once_without_restarting() {
+    let dir = tmp("volume-dialog");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    press(&mut app, KeyCode::F(5));
+    wait(&mut app, "running", |a| a.snap.as_ref().unwrap().state == pebble::tui::machine::RunState::Running);
+    let epoch = app.snap.as_ref().unwrap().epoch;
+    app.do_action(Action::Settings);
+    let vol = pebble::tui::settings::FIELDS.iter().position(|f| *f == pebble::tui::settings::Field::Volume).unwrap();
+    assert!(has(&screen(&mut app), "Volume (%)"));
+    click_hit(&mut app, Hit::SetField(vol));
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Backspace);
+    }
+    typed(&mut app, "loud");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::Settings(_)), "a bad volume keeps the dialog open");
+    assert!(has(&screen(&mut app), "not a number from 0 to 100"));
+    app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    typed(&mut app, "25");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::None));
+    assert_eq!(app.volume_now(), 25);
+    app.refresh();
+    let snap = app.snap.as_ref().unwrap();
+    assert_eq!((snap.state.clone(), snap.epoch), (pebble::tui::machine::RunState::Running, epoch), "no restart: still running the same machine");
+    assert!(std::fs::read_to_string(dir.join("config")).unwrap().contains("volume=25"));
+}
+
+#[test]
+fn a_restarted_machine_keeps_the_volume() {
+    let dir = tmp("volume-restart");
+    let mut app = app_with_sound(&dir);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    app.do_action(Action::VolumeDown);
+    app.do_action(Action::VolumeDown);
+    app.restart(None).unwrap();
+    wait(&mut app, "the new machine", |a| a.snap.as_ref().is_some_and(|s| !s.sound.is_empty()));
+    assert_eq!(app.volume_now(), 80);
+    assert!(has(&screen(&mut app), "♪ WAV file 80%"));
 }

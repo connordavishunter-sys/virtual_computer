@@ -16,7 +16,7 @@ cargo build --release
 ./target/release/pebble run prog.elf --trace              # every instruction and trap, to stderr
 echo hello | ./target/release/pebble run echo.elf         # the keyboard reads stdin
 ./target/release/pebble run prog.elf --disk demo.img --disk-size 64K
-./target/release/pebble run prog.elf --audio              # or --wav out.wav
+./target/release/pebble run prog.elf --audio              # live sound (--volume 50, or --wav out.wav)
 ./target/release/pebble run prog.elf --max-steps 1000000 --save a.vcs ; ./target/release/pebble run prog.elf --restore a.vcs
 ./target/release/pebble disasm prog.bin                   # base 0x80000000
 ./target/release/pebble fs ls demo.img                    # the host side of the file system
@@ -43,7 +43,7 @@ program that never installed a handler fails loudly instead of running off into 
 | Range | What |
 |---|---|
 | `0x0200_0000` | CLINT: `msip` +0, `mtimecmp` +0x4000, `mtime` +0xBFF8 |
-| `0x0C00_0000` | PLIC: source 1 = PIT, source 2 = keyboard. Contexts 0 (M) and 1 (S). Priority at 0, pending at 0x1000, enable at 0x2000 + 0x80 per context, threshold/claim at 0x200000 + 0x1000 per context |
+| `0x0C00_0000` | PLIC: source 1 = PIT, source 2 = keyboard, source 3 = sound stream. Contexts 0 (M) and 1 (S). Priority at 0, pending at 0x1000, enable at 0x2000 + 0x80 per context, threshold/claim at 0x200000 + 0x1000 per context |
 | `0x1100_0000` | the Pebble device window (`DEV_BASE`, 0x200 bytes) |
 | `0x8000_0000` | RAM |
 
@@ -72,10 +72,30 @@ authoritative description, including the command-block layouts, is in [src/platf
 | 0x108 | `PIT_STATUS` | read: bit 0 a period passed; write: clear |
 | 0x110 | `TIME_MS` | read: milliseconds since start |
 | 0x118 | `RAM_SIZE` | read: bytes of RAM |
+| 0x120 | `PCM_CMD` | write: address of a sound-stream command block; read: last status |
+| 0x128 / 0x130 | `PCM_CTRL` / `PCM_WATER` | bit 0 of `PCM_CTRL` raises PLIC source 3 while the stream holds `PCM_WATER` samples or fewer |
 
 The disk (512-byte sectors, backed by `--disk FILE`) and the sound device (four channels of notes mixed
 to 44.1 kHz mono) are driven by command blocks in RAM; DMA addresses are physical. Their layouts are in
 `src/platform.rs`. The sound device is played live with `--audio` and recorded with `--wav FILE`.
+
+**Sound** has two parts that play together (mixed, and clipped if they add up too loud). The *note channels*
+(`AUDIO_CMD`) take four rings of notes (a tone and a duration) for music and effects. The *stream* (`PCM_CMD`) takes
+raw samples (16-bit signed, mono, 44.1 kHz) for sound the guest computes as it goes: a synthesizer, a mixer, a player.
+The guest writes into a queue of 16384 samples (370 ms), the device plays it in order at real speed, and
+`PCM_WATER` with `PCM_CTRL` raises an interrupt when the queue runs low, so the guest can sleep in `wfi` and wake
+in time to refill it. How much it keeps queued is its latency. [examples/riscv/synth.c](examples/riscv/synth.c)
+is a complete, interrupt-driven example (build it as the comment at the top says, run it with `--audio`).
+
+**Live playback** (`--audio`, or Settings > Play sound) goes straight to ALSA, which PipeWire and PulseAudio both
+answer to, from a thread of its own, so the emulation never waits for the sound card. The emulator hands the card
+sound only 40 ms ahead of real time, with a 60 ms card buffer; a note or sample is heard about 40 to 100 ms after the
+guest sends it. `libasound` is loaded when sound is first asked for, not linked, so Pebble runs without it; where it
+is missing or cannot open the device, Pebble falls back to piping the samples to `paplay`, `pw-cat`, `aplay` or
+`ffplay` (which add a buffer of their own, often much longer). `PEBBLE_AUDIO=alsa` or `=player` insists on one,
+and `PEBBLE_ALSA_DEVICE=hw:1,0` (or `pulse`, ...) picks the ALSA device instead of `default`. `--volume N` (0 to
+100) sets the loudness; the terminal interface changes it while running (Machine > Volume up, Volume down, Mute, or
+Settings) and shows `♪ ALSA default 80%` in the status line, with a count if the sound ever stuttered.
 
 The keyboard reads stdin (or `--input FILE`). On a terminal it switches to cbreak mode on first use and
 restores it on exit; Ctrl-C arrives as a key, is caught by the reader, and exits with status 130.
@@ -105,10 +125,10 @@ or the keyboard.
   Enter to open, Tab completes a name, Backspace on an empty name goes up, a new name makes a new file where that
   is allowed (a disk image is created at the size in the settings).
 - **Settings** (File > Settings): RAM size, whether the timer follows the host clock or counts instructions, the
-  disk image (with a Browse button), the size of a new disk, sound (play through the host, and/or write a WAV file),
-  whether a program starts running when loaded, and the snapshot file. They are checked before they are kept and are
-  saved in `~/.config/pebble/config` (or `$PEBBLE_CONFIG`). Changing a disk takes effect at once; the other settings
-  restart the machine.
+  disk image (with a Browse button), the size of a new disk, sound (play through the host, its volume, and/or write
+  a WAV file), whether a program starts running when loaded, and the snapshot file. They are checked before they are kept and are
+  saved in `~/.config/pebble/config` (or `$PEBBLE_CONFIG`). Changing a disk or the volume takes effect at once; the
+  other settings restart the machine.
 - **The panes**: the *console* is the guest's keyboard and screen (the wheel scrolls back, the terminal's paste
   types into the guest); *registers* (changed ones are highlighted); *disassembly*, which follows the program counter
   until you scroll (click an address to set a breakpoint, `.` follows again); and *memory*, *display* or *CSRs*.
@@ -123,20 +143,20 @@ or the keyboard.
 ```
 pebble                          the terminal interface (when stdin and stdout are terminals)
 pebble tui [PROG] [options]     the same with a program loaded; --ram, --disk, --disk-size, --steps-timer,
-                                --audio, --wav, --restore, and --run to start it at once
+                                --audio, --volume, --wav, --restore, and --run to start it at once
 pebble run PROG [options]       PROG is an ELF executable or a flat binary loaded at 0x80000000
 pebble disasm PROG [--base A]   disassemble a flat binary
 pebble fs ...                   the file system on a disk image (below)
 ```
 
 `run` options: `--ram SIZE` (16M), `--trace`, `--input FILE`, `--disk FILE` with `--disk-size SIZE` to make
-it, `--audio`, `--wav FILE`, `--max-steps N`, `--steps-timer N`, `--dump` (registers at the end), `--save FILE`,
+it, `--audio`, `--volume N`, `--wav FILE`, `--max-steps N`, `--steps-timer N`, `--dump` (registers at the end), `--save FILE`,
 `--restore FILE`. Guest output goes to stdout, traces to stderr. The exit status is the guest's
 `SYS_EXIT` value.
 
 **Snapshots** hold the registers, CSRs, privilege mode, devices' registers and all of RAM, stored
 compactly (runs of zeros cost almost nothing). Pending keyboard input, what the console already
-printed, the contents of an attached disk and the sound device's queue are not included. The format
+printed, the contents of an attached disk and the sound device's queues and registers are not included. The format
 starts with `VCSNAP\0` and a version (now 3); snapshots from the old machine are not read.
 
 ## Writing programs
@@ -217,7 +237,8 @@ pseudo-terminal, checking that it takes the screen and the mouse and gives them 
 
 The rest: `tests/rv_basic.rs` (instruction edge cases, the disassembler, the CLI), `tests/devices.rs`
 (console, keyboard, disk, sound, timer, PIT/PLIC interrupts, snapshots, ELF loading), `tests/audio.rs`
-(the synthesizer), `tests/vcfs2.rs` and `tests/vcfs2_cli.rs` (the file system).
+(the synthesizer, the mixer and the sound stream), `tests/alsa.rs` (the live output, on ALSA's silent `null` device, skipped without
+`libasound`), `tests/vcfs2.rs` and `tests/vcfs2_cli.rs` (the file system).
 
 ## What is not here yet
 

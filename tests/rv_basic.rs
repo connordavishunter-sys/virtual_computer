@@ -176,3 +176,22 @@ fn the_run_command_runs_flat_binaries_and_elf_files() {
     let _ = std::fs::remove_file(&flat);
     let _ = std::fs::remove_file(&elffile);
 }
+
+#[test]
+fn the_volume_option_wants_a_number_from_0_to_100() {
+    let dir = tmp("volume");
+    std::fs::create_dir_all(&dir).unwrap();
+    let prog = dir.join("p.bin");
+    let mut code = li(T0, DEV_BASE + pebble::platform::SYS_EXIT);
+    code.extend([sd(T0, ZERO, 0), jal(ZERO, 0)]);
+    std::fs::write(&prog, bytes(&code)).unwrap();
+    for bad in ["101", "-5", "loud"] {
+        let o = pebble(&["run", prog.to_str().unwrap(), "--volume", bad]);
+        assert!(!o.status.success(), "{bad}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("--volume"), "{bad}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let o = pebble(&["run", prog.to_str().unwrap(), "--volume", "50%"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = pebble(&["run", prog.to_str().unwrap(), "--volume"]);
+    assert!(!o.status.success());
+}

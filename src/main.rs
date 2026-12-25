@@ -21,7 +21,7 @@ TERMINAL INTERFACE: pebble with no arguments opens it (when run in a terminal). 
 loads a program, File > Attach disk picks a disk image, File > Settings configures the machine; every
 menu and dialog works with the mouse or the keyboard (F10 opens the menus, F1 lists the keys). Settings
 are kept in ~/.config/pebble/config (or $PEBBLE_CONFIG). `tui` accepts --ram, --disk, --disk-size,
---steps-timer, --audio, --wav and --restore, and starts the program paused unless --run is given.
+--steps-timer, --audio, --volume, --wav and --restore, and starts the program paused unless --run is given.
 
 RUN OPTIONS:
   --ram SIZE         RAM size, e.g. 64K, 16M, 1G (default 16M)
@@ -30,7 +30,9 @@ RUN OPTIONS:
   --disk FILE        attach FILE as the guest's disk (512-byte sectors; changes are written to it)
   --disk-size SIZE   create FILE with this size if it does not exist (e.g. 64K, 10M); if it does
                      exist the size must match
-  --audio            play the sound device through the host's player (paplay, pw-cat, aplay or ffplay)
+  --audio            play the sound live: straight to ALSA (PipeWire and PulseAudio answer to it), else
+                     through a player (paplay, pw-cat, aplay or ffplay). PEBBLE_AUDIO=alsa or =player insists
+  --volume N         with --audio: how loud, 0 to 100 (default 100)
   --wav FILE         write the sound device's output to FILE (16-bit mono 44.1 kHz WAV); with --audio, both
   --max-steps N      stop after N steps
   --steps-timer N    make the timer tick once per N instructions instead of by the host clock (deterministic)
@@ -410,6 +412,10 @@ fn cmd_tui(args: &[String]) -> Result<i32, String> {
             }
             "--audio" => settings.audio_play = true,
             "--wav" => settings.wav = it.next().ok_or("--wav needs a file")?.clone(),
+            "--volume" => {
+                settings.volume = it.next().ok_or("--volume needs a number from 0 to 100")?.clone();
+                settings.volume_percent()?;
+            }
             "--run" => settings.autorun = true,
             "--restore" => restore = Some(it.next().ok_or("--restore needs a file")?.clone()),
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
@@ -424,7 +430,7 @@ fn cmd_tui(args: &[String]) -> Result<i32, String> {
     if restore.is_some() && program.is_none() {
         return Err("--restore needs a program file".to_string());
     }
-    pebble::tui::run(Launch { settings, program, restore })
+    pebble::tui::run(Launch { settings, program, restore, config: None })
 }
 
 
@@ -486,6 +492,11 @@ fn parse_run(args: &[String]) -> Result<RunOpts, String> {
             "--dump" => o.dump = true,
             "--audio" => o.audio.play = true,
             "--wav" => o.audio.wav = Some(it.next().ok_or("--wav needs a file")?.clone()),
+            "--volume" => {
+                let v = it.next().ok_or("--volume needs a number from 0 to 100")?;
+                let n = v.trim_end_matches('%').parse::<u8>().ok().filter(|&n| n <= 100).ok_or(format!("--volume: '{v}' is not a number from 0 to 100"))?;
+                o.audio.volume.store(n, std::sync::atomic::Ordering::Relaxed);
+            }
             "--disk" => o.disk = Some(it.next().ok_or("--disk needs a file")?.clone()),
             "--disk-size" => {
                 let v = it.next().ok_or("--disk-size needs a size")?;

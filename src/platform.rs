@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! 0x0200_0000  CLINT     software interrupt, timer (mtime, mtimecmp)
-//! 0x0c00_0000  PLIC      external interrupts: 1 = PIT, 2 = keyboard
+//! 0x0c00_0000  PLIC      external interrupts: 1 = PIT, 2 = keyboard, 3 = sound stream
 //! 0x1100_0000  DEV       the pebble devices below (console, keyboard, PIT, disk, sound, display)
 //! 0x8000_0000  RAM
 //! ```
@@ -40,6 +40,8 @@ pub const PLIC_SIZE: u64 = 0x0400_0000;
 /// PLIC source numbers.
 pub const IRQ_PIT: u32 = 1;
 pub const IRQ_KBD: u32 = 2;
+/// Raised while the sound stream is at or below its low-water mark (see `PCM_CTRL`).
+pub const IRQ_PCM: u32 = 3;
 
 pub const DEV_BASE: u64 = 0x1100_0000;
 pub const DEV_SIZE: u64 = 0x200;
@@ -209,8 +211,76 @@ pub const AUDIO_E_RAM: u64 = 3;
 pub const AUDIO_E_FULL: u64 = 4;
 /// Tone bits 0-11: the frequency in Hz.
 pub const AUDIO_FREQ_MASK: u64 = 0x0FFF;
+/// `AUDIO_D_BUSY` bit 4 (above the four channels): streamed samples are waiting to be played.
+pub const AUDIO_BUSY_PCM: u64 = 1 << 4;
 /// Tone bits 14-15: the instrument.
 pub const AUDIO_TRIANGLE: u64 = 0x0000;
 pub const AUDIO_SQUARE: u64 = 0x4000;
 pub const AUDIO_SAW: u64 = 0x8000;
 pub const AUDIO_NOISE: u64 = 0xC000;
+
+// ---- Sound stream ----
+//
+// For sound that is computed as it plays (a synthesizer, a mixer, a music player) rather than
+// described as notes. The guest hands the device raw samples, 16-bit signed little-endian, mono,
+// at the same 44.1 kHz; the device plays them in order, at that rate, mixed with whatever the
+// note channels are doing (the sum is clipped). The stream is a first-in first-out queue of
+// `PCM_CAPACITY` samples (about 370 ms): the guest keeps it topped up, and the length of what it
+// keeps queued is its latency. Like the notes it is driven by one register and a command block:
+//
+//   +0   PCM_D_OP        in:  PCM_INFO, PCM_WRITE or PCM_STOP
+//   +8   PCM_D_STATUS    out: PCM_OK or a PCM_E_* error
+//   +16  PCM_D_ADDR      in:  address of the samples (PCM_WRITE)
+//   +24  PCM_D_COUNT     in:  how many samples to write (PCM_WRITE)
+//   +32  PCM_D_WRITTEN   out: how many were taken: the smaller of the count and the free room
+//   +40  PCM_D_FREE      out: free room, in samples
+//   +48  PCM_D_QUEUED    out: samples waiting to be played
+//   +56  PCM_D_UNDERRUNS out: how many times the stream ran dry while playing (since reset)
+//
+// `PCM_WRITE` takes what fits and says how much that was, so a guest can write whatever it has and
+// keep the rest for next time. Samples taken are not given back. `PCM_STOP` throws away what has
+// not been played. `PCM_D_QUEUED` reaching 0 means everything has been played. An underrun is
+// counted when the device wants a sample and the queue is empty after it had been playing, so a
+// stream that ends is counted a moment after it runs out (or not at all if the machine stops
+// first). Playing needs the clock to run: on the wall clock the queue empties in real time; with
+// `--steps-timer` it empties as instructions are executed. With live sound the queue is drained a
+// little ahead of real time (about 40 ms) because that much is already handed to the sound card.
+//
+// `PCM_CTRL` bit 0 (`PCM_IRQ_EN`) raises PLIC source `IRQ_PCM` while the queue holds `PCM_WATER`
+// samples or fewer: refill it (or write enough to put it above the mark) and the line drops. A
+// guest sleeping in `wfi` is woken in time. Neither register, nor the queue, is part of a snapshot.
+
+/// Write: address of a command block; running it is the effect. Read: last status.
+pub const PCM_CMD: u64 = 0x120;
+/// Read/write: bit 0 `PCM_IRQ_EN`.
+pub const PCM_CTRL: u64 = 0x128;
+/// `PCM_CTRL` bit 0.
+pub const PCM_IRQ_EN: u64 = 1;
+/// Read/write: the low-water mark, in samples (at most `PCM_CAPACITY`).
+pub const PCM_WATER: u64 = 0x130;
+/// Samples the stream can hold.
+pub const PCM_CAPACITY: u64 = 16384;
+/// Bytes in a command block.
+pub const PCM_BLOCK_SIZE: u64 = 64;
+pub const PCM_D_OP: u64 = 0;
+pub const PCM_D_STATUS: u64 = 8;
+pub const PCM_D_ADDR: u64 = 16;
+pub const PCM_D_COUNT: u64 = 24;
+pub const PCM_D_WRITTEN: u64 = 32;
+pub const PCM_D_FREE: u64 = 40;
+pub const PCM_D_QUEUED: u64 = 48;
+pub const PCM_D_UNDERRUNS: u64 = 56;
+/// Operation: only report the state.
+pub const PCM_INFO: u64 = 0;
+/// Operation: queue samples.
+pub const PCM_WRITE: u64 = 1;
+/// Operation: throw away the samples not yet played.
+pub const PCM_STOP: u64 = 2;
+/// Status: done.
+pub const PCM_OK: u64 = 0;
+/// Status: unknown operation.
+pub const PCM_E_OP: u64 = 1;
+/// Status: the count is larger than the queue could ever hold.
+pub const PCM_E_COUNT: u64 = 2;
+/// Status: the samples are not all inside RAM.
+pub const PCM_E_RAM: u64 = 3;

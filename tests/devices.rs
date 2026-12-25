@@ -240,6 +240,198 @@ fn a_bad_audio_block_is_reported_and_queues_nothing() {
     assert_eq!(cpu.audio().queued(0), 0);
 }
 
+// ---------------------------------------------------------------- the sound stream
+
+/// Fill in a stream command block.
+fn pcm_block(cpu: &mut Cpu, blk: u64, op: u64, addr: u64, count: u64) {
+    cpu.poke(blk + PCM_D_OP, 8, op);
+    cpu.poke(blk + PCM_D_ADDR, 8, addr);
+    cpu.poke(blk + PCM_D_COUNT, 8, count);
+}
+
+/// Put `samples` in RAM at `addr`, 16-bit little-endian.
+fn poke_samples(cpu: &mut Cpu, addr: u64, samples: &[i16]) {
+    for (i, s) in samples.iter().enumerate() {
+        cpu.poke(addr + 2 * i as u64, 2, *s as u16 as u64);
+    }
+}
+
+#[test]
+fn the_guest_streams_samples_and_they_play_in_order() {
+    let blk = RAM_BASE + 0x1000;
+    let buf = RAM_BASE + 0x2000;
+    let (mut cpu, _) = machine(1 << 20, b"", &bytes(&finish(store64(dev(PCM_CMD), blk))));
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    cpu.attach_audio(Box::new(VecSink(heard.clone())));
+    cpu.set_audio_clock(Clock::Steps(4));
+    let wave: Vec<i16> = (0..300).map(|i| (i * 100 - 15000) as i16).collect();
+    poke_samples(&mut cpu, buf, &wave);
+    pcm_block(&mut cpu, blk, PCM_WRITE, buf, 300);
+    assert_eq!(cpu.run(100_000), Ok(0));
+    assert_eq!(q(&cpu, blk + PCM_D_STATUS), PCM_OK);
+    assert_eq!(q(&cpu, blk + PCM_D_WRITTEN), 300);
+    assert_eq!(q(&cpu, blk + PCM_D_QUEUED), 300);
+    assert_eq!(q(&cpu, blk + PCM_D_FREE), PCM_CAPACITY - 300);
+    assert!(cpu.audio_finish().is_empty());
+    assert_eq!(&heard.borrow()[..300], &wave[..], "the samples come out as they went in");
+    assert_eq!(cpu.audio().pcm_underruns(), 1, "running out at the end is one underrun");
+}
+
+#[test]
+fn a_stream_write_takes_what_fits_and_stop_throws_the_rest_away() {
+    let (b1, b2, b3, b4) = (RAM_BASE + 0x1000, RAM_BASE + 0x1100, RAM_BASE + 0x1200, RAM_BASE + 0x1300);
+    let buf = RAM_BASE + 0x4000;
+    let mut code = store64(dev(PCM_CMD), b1);
+    code.extend(store64(dev(PCM_CMD), b2));
+    code.extend(store64(dev(PCM_CMD), b3));
+    code.extend(store64(dev(PCM_CMD), b4));
+    let (mut cpu, _) = machine(1 << 20, b"", &bytes(&finish(code)));
+    // not played at all: no sink, and the instruction clock is slower than this short program
+    cpu.set_audio_clock(Clock::Steps(1_000_000));
+    pcm_block(&mut cpu, b1, PCM_WRITE, buf, PCM_CAPACITY - 10);
+    pcm_block(&mut cpu, b2, PCM_WRITE, buf, 100); // only 10 fit
+    pcm_block(&mut cpu, b3, PCM_WRITE, buf, 5); // none fit
+    pcm_block(&mut cpu, b4, PCM_STOP, 0, 0);
+    assert_eq!(cpu.run(100_000), Ok(0));
+    assert_eq!(q(&cpu, b1 + PCM_D_WRITTEN), PCM_CAPACITY - 10);
+    assert_eq!(q(&cpu, b2 + PCM_D_WRITTEN), 10);
+    assert_eq!(q(&cpu, b2 + PCM_D_FREE), 0);
+    assert_eq!(q(&cpu, b3 + PCM_D_STATUS), PCM_OK, "a full queue is not an error");
+    assert_eq!(q(&cpu, b3 + PCM_D_WRITTEN), 0);
+    assert_eq!(q(&cpu, b3 + PCM_D_QUEUED), PCM_CAPACITY);
+    assert_eq!(q(&cpu, b4 + PCM_D_QUEUED), 0, "stop empties it");
+    assert_eq!(q(&cpu, b4 + PCM_D_FREE), PCM_CAPACITY);
+}
+
+#[test]
+fn bad_stream_commands_are_reported_and_take_nothing() {
+    let (b1, b2, b3, b4) = (RAM_BASE + 0x1000, RAM_BASE + 0x1100, RAM_BASE + 0x1200, RAM_BASE + 0x1300);
+    let mut code = store64(dev(PCM_CMD), b1);
+    code.extend(store64(dev(PCM_CMD), b2));
+    code.extend(store64(dev(PCM_CMD), b3));
+    code.extend(store64(dev(PCM_CMD), b4));
+    let (mut cpu, _) = machine(1 << 20, b"", &bytes(&finish(code)));
+    cpu.set_audio_clock(Clock::Steps(1_000_000));
+    pcm_block(&mut cpu, b1, 77, 0, 0);
+    pcm_block(&mut cpu, b2, PCM_WRITE, RAM_BASE + 0x4000, PCM_CAPACITY + 1);
+    pcm_block(&mut cpu, b3, PCM_WRITE, RAM_BASE + (1 << 20) - 10, 100); // runs off the end of RAM
+    pcm_block(&mut cpu, b4, PCM_WRITE, 0x1234, 4); // not RAM at all
+    assert_eq!(cpu.run(100_000), Ok(0));
+    assert_eq!(q(&cpu, b1 + PCM_D_STATUS), PCM_E_OP);
+    assert_eq!(q(&cpu, b2 + PCM_D_STATUS), PCM_E_COUNT);
+    assert_eq!(q(&cpu, b3 + PCM_D_STATUS), PCM_E_RAM);
+    assert_eq!(q(&cpu, b4 + PCM_D_STATUS), PCM_E_RAM);
+    for b in [b1, b2, b3, b4] {
+        assert_eq!(q(&cpu, b + PCM_D_WRITTEN), 0);
+        assert_eq!(q(&cpu, b + PCM_D_QUEUED), 0);
+    }
+}
+
+#[test]
+fn a_stream_command_block_outside_ram_is_an_access_fault() {
+    let r = run(&store64(dev(PCM_CMD), RAM_BASE + (1 << 20) - 8), 1000);
+    assert!(matches!(r.result, Err(Fault::NoHandler { cause: 7, .. })), "{:?}", r.result);
+}
+
+#[test]
+fn the_stream_shows_in_the_busy_bits_and_plays_with_the_notes() {
+    let (pb, ab) = (RAM_BASE + 0x1000, RAM_BASE + 0x1100);
+    let buf = RAM_BASE + 0x4000;
+    let mut code = store64(dev(PCM_CMD), pb);
+    code.extend(store64(dev(AUDIO_CMD), ab));
+    let (mut cpu, _) = machine(1 << 20, b"", &bytes(&finish(code)));
+    cpu.set_audio_clock(Clock::Steps(1_000_000));
+    poke_samples(&mut cpu, buf, &[1000; 50]);
+    pcm_block(&mut cpu, pb, PCM_WRITE, buf, 50);
+    cpu.poke(ab + AUDIO_D_OP, 8, AUDIO_INFO);
+    assert_eq!(cpu.run(100_000), Ok(0));
+    assert_eq!(q(&cpu, ab + AUDIO_D_BUSY), AUDIO_BUSY_PCM, "bit 4: the stream, no note channel");
+}
+
+/// A program that sets up the PLIC and `mie` for the stream's interrupt, streams `count` samples
+/// with the low-water mark at `water`, and then waits (with `wait`) for the handler, which
+/// claims the interrupt, notes what it saw and quits.
+fn stream_interrupt_program(blk: u64, water: u64, wait: u32) -> Vec<u32> {
+    let mut c = Vec::new();
+    c.push(0);
+    let handler = c.len();
+    c.push(csrrs(A0, 0x342, ZERO)); // mcause
+    c.extend(li(T0, PLIC_BASE + 0x200004));
+    c.push(lw(A1, T0, 0)); // the claimed source
+    c.extend(store64(dev(PCM_CMD), blk + 0x100)); // an INFO command (the test fills it in): reports the queue
+    c.extend(li(T2, blk + 0x100));
+    c.push(ld(A2, T2, PCM_D_QUEUED as i32));
+    c.extend(store64(dev(PCM_CTRL), 0)); // line off
+    c.push(sw(T0, A1, 0)); // complete
+    c.extend(finish(vec![]));
+    let main = c.len();
+    c[0] = jal(ZERO, (main * 4) as i32);
+    c.extend(li(T0, RAM_BASE + (handler as u64) * 4));
+    c.push(csrrw(ZERO, 0x305, T0));
+    c.extend(li(T0, PLIC_BASE + 4 * IRQ_PCM as u64));
+    c.push(addi(T1, ZERO, 1));
+    c.push(sw(T0, T1, 0));
+    c.extend(li(T0, PLIC_BASE + 0x2000));
+    c.extend(li(T1, 1 << IRQ_PCM));
+    c.push(sw(T0, T1, 0));
+    c.extend(li(T0, 1 << 11));
+    c.push(csrrs(ZERO, 0x304, T0)); // mie.MEIE
+    c.push(csrrsi(ZERO, 0x300, 8));
+    c.extend(store64(dev(PCM_CMD), blk)); // WRITE (the block is filled in by the test)
+    c.extend(store64(dev(PCM_WATER), water));
+    c.extend(store64(dev(PCM_CTRL), PCM_IRQ_EN));
+    c.push(wait);
+    c.push(jal(ZERO, -4));
+    c
+}
+
+#[test]
+fn the_stream_raises_an_interrupt_when_it_runs_low() {
+    let blk = RAM_BASE + 0x3000;
+    let (mut cpu, _) = machine(1 << 20, b"", &bytes(&stream_interrupt_program(blk, 500, addi(ZERO, ZERO, 0))));
+    cpu.set_audio_clock(Clock::Steps(8)); // one sample every 8 instructions
+    cpu.poke(blk + PCM_D_ADDR, 8, RAM_BASE + 0x8000);
+    cpu.poke(blk + PCM_D_COUNT, 8, 2000);
+    cpu.poke(blk + PCM_D_OP, 8, PCM_WRITE);
+    assert_eq!(cpu.run(1_000_000), Ok(0));
+    assert_eq!(cpu.regs[A0 as usize], (1 << 63) | 11, "machine external interrupt");
+    assert_eq!(cpu.regs[A1 as usize], IRQ_PCM as u64, "the PLIC said the stream");
+    assert!(cpu.regs[A2 as usize] <= 500, "it was at or below the mark: {}", cpu.regs[A2 as usize]);
+    // 1500 samples have to play before 500 are left: 12000 instructions, noticed within a poll interval
+    assert!(cpu.steps > 12_000 && cpu.steps < 12_000 + 3 * 1024, "{} steps", cpu.steps);
+}
+
+#[test]
+fn a_guest_asleep_in_wfi_is_woken_when_the_stream_runs_low() {
+    let blk = RAM_BASE + 0x3000;
+    let (mut cpu, _) = machine(1 << 20, b"", &bytes(&stream_interrupt_program(blk, 1000, WFI)));
+    // the wall clock (the default): 3000 samples is 68 ms, and the line rises at 1000 left, 45 ms in
+    cpu.poke(blk + PCM_D_ADDR, 8, RAM_BASE + 0x8000);
+    cpu.poke(blk + PCM_D_COUNT, 8, 3000);
+    cpu.poke(blk + PCM_D_OP, 8, PCM_WRITE);
+    let start = std::time::Instant::now();
+    assert_eq!(cpu.run(1_000_000), Ok(0));
+    let took = start.elapsed();
+    assert_eq!(cpu.regs[A1 as usize], IRQ_PCM as u64);
+    assert!(cpu.regs[A2 as usize] <= 1000);
+    assert!(took >= std::time::Duration::from_millis(35), "woke far too early: {took:?}");
+    assert!(took < std::time::Duration::from_millis(400), "woke far too late: {took:?}");
+}
+
+#[test]
+fn a_restored_snapshot_starts_with_an_empty_stream() {
+    let blk = RAM_BASE + 0x1000;
+    let (mut cpu, _) = machine(1 << 20, b"", &bytes(&finish(store64(dev(PCM_CMD), blk))));
+    cpu.set_audio_clock(Clock::Steps(1_000_000));
+    let snap = cpu.save_state();
+    pcm_block(&mut cpu, blk, PCM_WRITE, RAM_BASE + 0x4000, 100);
+    assert_eq!(cpu.run(100_000), Ok(0));
+    assert_eq!(cpu.audio().pcm_queued(), 100);
+    cpu.load_state(&snap).unwrap();
+    assert_eq!(cpu.audio().pcm_queued(), 0, "the sound is not part of a snapshot");
+    assert_eq!(cpu.audio().pcm_underruns(), 0);
+}
+
 // ---------------------------------------------------------------- timers and interrupts
 
 /// A machine whose clock is the instruction count: one `mtime` tick per `n` steps.

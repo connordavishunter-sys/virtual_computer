@@ -316,3 +316,126 @@ fn a_sink_that_fails_is_dropped_and_reported() {
     assert_eq!(good.borrow().len(), 500, "the other sink got everything");
 }
 
+
+// ---------------------------------------------------------------- the sound stream
+
+fn pcm_bytes(samples: &[i16]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+#[test]
+fn streamed_samples_are_mixed_with_the_notes_and_the_sum_is_clipped() {
+    let wave = [30000i16, -30000, 100, -100, 0, 32767, -32768];
+    let mut notes_only = Audio::new();
+    notes_only.queue(0, [sq(8820, 100)]); // a fast square wave: flips every 2-3 samples
+    let a = notes_only.render(wave.len());
+    let mut mixed = Audio::new();
+    mixed.queue(0, [sq(8820, 100)]);
+    assert_eq!(mixed.pcm_push(&pcm_bytes(&wave)), wave.len());
+    let m = mixed.render(wave.len());
+    for i in 0..wave.len() {
+        let want = (a[i] as i32 + wave[i] as i32).clamp(-32768, 32767) as i16;
+        assert_eq!(m[i], want, "sample {i}: note {} + stream {}", a[i], wave[i]);
+    }
+    assert!(a.iter().any(|&s| s != 0), "the note really was sounding");
+    assert!(m.contains(&32767), "and the loud ones clipped");
+}
+
+#[test]
+fn the_stream_alone_plays_as_it_was_written() {
+    let mut a = Audio::new();
+    let wave: Vec<i16> = (-500..500).map(|i| (i * 60) as i16).collect();
+    assert_eq!(a.pcm_push(&pcm_bytes(&wave)), 1000);
+    assert_eq!(a.pcm_queued(), 1000);
+    assert_eq!(a.busy_mask(), AUDIO_BUSY_PCM);
+    assert_eq!(&a.render(1000)[..], &wave[..]);
+    assert_eq!(a.busy_mask(), 0);
+    assert_eq!(a.pcm_free(), PCM_CAPACITY as usize);
+}
+
+#[test]
+fn an_odd_byte_is_ignored_and_a_full_queue_takes_only_what_fits() {
+    let mut a = Audio::new();
+    assert_eq!(a.pcm_push(&[1, 0, 2, 0, 3]), 2, "two whole samples; the stray byte is not one");
+    let big = vec![0u8; (PCM_CAPACITY as usize + 50) * 2];
+    assert_eq!(a.pcm_push(&big), PCM_CAPACITY as usize - 2);
+    assert_eq!(a.pcm_free(), 0);
+    assert_eq!(a.pcm_push(&[0, 0]), 0);
+}
+
+#[test]
+fn running_dry_while_playing_counts_as_an_underrun_and_silence_does_not() {
+    let mut a = Audio::new();
+    a.render(500);
+    assert_eq!(a.pcm_underruns(), 0, "a stream nobody started is not late");
+    a.pcm_push(&pcm_bytes(&[7; 10]));
+    assert_eq!(a.render(10), vec![7; 10]);
+    assert_eq!(a.pcm_underruns(), 0, "it has not been asked for more yet");
+    assert_eq!(a.render(100), vec![0; 100], "silence when it has run out");
+    assert_eq!(a.pcm_underruns(), 1, "once, however long the gap");
+    a.pcm_push(&pcm_bytes(&[7; 10]));
+    a.render(50);
+    assert_eq!(a.pcm_underruns(), 2);
+    a.reset();
+    assert_eq!(a.pcm_underruns(), 0);
+}
+
+#[test]
+fn flushing_the_stream_drops_what_was_queued_and_is_not_an_underrun() {
+    let mut a = Audio::new();
+    a.pcm_push(&pcm_bytes(&[5; 100]));
+    a.pcm_flush();
+    assert_eq!(a.pcm_queued(), 0);
+    assert_eq!(a.render(10), vec![0; 10]);
+    assert_eq!(a.pcm_underruns(), 0);
+    // stopping the notes leaves the stream alone; resetting clears both
+    a.pcm_push(&pcm_bytes(&[5; 100]));
+    a.queue(0, [sq(441, 100)]);
+    a.stop();
+    assert_eq!((a.pcm_queued(), a.queued(0)), (100, 0));
+    a.queue(0, [sq(441, 100)]);
+    a.reset();
+    assert_eq!((a.pcm_queued(), a.queued(0)), (0, 0));
+}
+
+#[test]
+fn the_stream_drains_in_real_time_even_with_nobody_listening() {
+    let mut a = Audio::new();
+    a.sync(0); // idle: the clock just catches up
+    a.pcm_push(&pcm_bytes(&[1; 8000]));
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    a.sync(0);
+    let played = 8000 - a.pcm_queued();
+    // 40 ms is 1764 samples; allow a lot for a loaded machine, but it must be neither none nor all
+    assert!((1000..8000).contains(&played), "played {played}");
+    assert_eq!(a.lead_ms(), 60);
+}
+
+struct Wants(Option<u32>);
+
+impl AudioSink for Wants {
+    fn write(&mut self, _: &[i16]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn lead_ms(&self) -> Option<u32> {
+        self.0
+    }
+    fn describe(&self) -> String {
+        "test".into()
+    }
+}
+
+#[test]
+fn the_sink_with_the_smallest_wish_sets_how_far_ahead_the_sound_runs() {
+    let mut a = Audio::new();
+    assert_eq!(a.lead_ms(), 60, "the default");
+    a.add_sink(Box::new(Wants(None)));
+    assert_eq!(a.lead_ms(), 60);
+    a.add_sink(Box::new(Wants(Some(40))));
+    assert_eq!(a.lead_ms(), 40);
+    a.add_sink(Box::new(Wants(Some(25))));
+    a.add_sink(Box::new(Wants(Some(90))));
+    assert_eq!(a.lead_ms(), 25);
+    assert_eq!(a.outputs(), vec!["test"; 4]);
+    assert_eq!(a.glitches(), 0);
+}

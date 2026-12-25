@@ -4,11 +4,13 @@ use super::console::Console;
 use super::machine::{lock, Backend, Cmd, DiskSpec, MachineConfig, Program, RunState, Snapshot, Symbols, ViewReq};
 use super::picker::{Outcome, Picker, Purpose};
 use super::settings::{Field, Kind, Settings, SettingsDlg, FIELDS};
+use crate::audio::Volume;
 use crate::disasm::reg_name;
 use crate::platform::RAM_BASE;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,6 +63,9 @@ pub enum Action {
     Step,
     Step10,
     Reset,
+    VolumeUp,
+    VolumeDown,
+    Mute,
     LayoutDebugger,
     LayoutConsole,
     LayoutScreen,
@@ -134,6 +139,10 @@ pub const MENUS: [MenuDef; 5] = [
             item("Step 10", "F8", Action::Step10),
             SEP,
             item("Reset", "F9", Action::Reset),
+            SEP,
+            item("Volume up", "", Action::VolumeUp),
+            item("Volume down", "", Action::VolumeDown),
+            item("Mute", "", Action::Mute),
         ],
     },
     MenuDef {
@@ -230,6 +239,8 @@ pub struct Launch {
     pub program: Option<String>,
     /// A snapshot file to start from (with `program`).
     pub restore: Option<String>,
+    /// Where to keep the settings (`None`: the usual place, see `Settings::config_path`).
+    pub config: Option<PathBuf>,
 }
 
 // ------------------------------------------------------------------ the app
@@ -263,6 +274,12 @@ pub struct App {
     pub menu: Option<MenuState>,
     pub modal: Modal,
     pub msg: String,
+    /// The file the settings are kept in.
+    pub config: Option<PathBuf>,
+    /// The live sound's volume, shared with the sound output (0 to 100).
+    pub volume: Volume,
+    /// What the volume was before it was muted.
+    pub premute: u8,
     pub quit: bool,
     pub exit_code: i32,
     pub hits: Vec<(Rect, Hit)>,
@@ -332,6 +349,7 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 impl App {
     pub fn new(launch: Launch) -> Result<App, String> {
+        let volume = launch.settings.volume_percent().unwrap_or(100);
         let mut app = App {
             active: launch.settings.clone(),
             settings: launch.settings,
@@ -357,6 +375,9 @@ impl App {
             menu: None,
             modal: Modal::None,
             msg: String::new(),
+            config: launch.config.clone().or_else(Settings::config_path),
+            volume: Arc::new(AtomicU8::new(volume)),
+            premute: 100,
             quit: false,
             exit_code: 0,
             hits: Vec::new(),
@@ -380,7 +401,31 @@ impl App {
 
     fn config(&self, restore: Option<Vec<u8>>) -> Result<MachineConfig, String> {
         let program = self.program.clone().ok_or("no program is loaded")?;
-        self.active.machine(program, restore)
+        let mut cfg = self.active.machine(program, restore)?;
+        cfg.audio.volume = self.volume.clone(); // the one the menu and the dialog change
+        Ok(cfg)
+    }
+
+    /// Write the settings file.
+    pub fn save_settings(&self) -> Result<(), String> {
+        self.settings.save_to(self.config.as_deref())
+    }
+
+    pub fn volume_now(&self) -> u8 {
+        self.volume.load(Ordering::Relaxed)
+    }
+
+    /// Change the volume at once, and keep it in the settings.
+    pub fn set_volume(&mut self, percent: u8) {
+        let percent = percent.min(100);
+        self.volume.store(percent, Ordering::Relaxed);
+        self.settings.volume = percent.to_string();
+        self.active.volume = self.settings.volume.clone();
+        let saved = self.save_settings();
+        self.msg = match saved {
+            Ok(()) => format!("volume {percent}%"),
+            Err(e) => format!("volume {percent}% (not saved: {e})"),
+        };
     }
 
     /// Build the machine again from the loaded program and the active settings.
@@ -515,6 +560,7 @@ impl App {
             Action::Pause => matches!(state, Some(RunState::Running)),
             Action::Step | Action::Step10 => matches!(state, Some(RunState::Paused)),
             Action::Reset => has,
+            Action::VolumeUp | Action::VolumeDown | Action::Mute => true,
         }
     }
 
@@ -528,6 +574,7 @@ impl App {
             Action::LowerScreen => self.lower == Lower::Screen,
             Action::LowerCsrs => self.lower == Lower::Csrs,
             Action::FollowPc => self.dis_anchor.is_none(),
+            Action::Mute => self.volume_now() == 0,
             _ => false,
         }
     }
@@ -576,7 +623,7 @@ impl App {
                 self.settings.disk.clear();
                 self.active.disk.clear();
                 self.send(Cmd::Disk(None));
-                let _ = self.settings.save();
+                let _ = self.save_settings();
             }
             Action::SaveSnapshot => {
                 let cur = self.settings.snapshot.clone();
@@ -630,6 +677,17 @@ impl App {
             Action::Step => self.send(Cmd::Step(1)),
             Action::Step10 => self.send(Cmd::Step(10)),
             Action::Reset => self.send(Cmd::Reset),
+            Action::VolumeUp => self.set_volume(self.volume_now().saturating_add(10).min(100)),
+            Action::VolumeDown => self.set_volume(self.volume_now().saturating_sub(10)),
+            Action::Mute => {
+                if self.volume_now() == 0 {
+                    let back = self.premute.max(10);
+                    self.set_volume(back);
+                } else {
+                    self.premute = self.volume_now();
+                    self.set_volume(0);
+                }
+            }
             Action::LayoutDebugger => self.layout = Layout::Debugger,
             Action::LayoutConsole => {
                 self.layout = Layout::Console;
@@ -752,7 +810,7 @@ impl App {
                         self.active.disk = self.settings.disk.clone();
                         self.active.disk_size = self.settings.disk_size.clone();
                         self.send(Cmd::Disk(spec));
-                        let _ = self.settings.save();
+                        let _ = self.save_settings();
                     }
                 }
             }
@@ -775,10 +833,13 @@ impl App {
             return;
         }
         let new = dlg.s;
+        if let Ok(v) = new.volume_percent() {
+            self.volume.store(v, Ordering::Relaxed); // takes effect at once, no restart
+        }
         let restart = new.needs_restart(&self.active);
         let disk_changed = new.disk != self.active.disk;
         self.settings = new.clone();
-        let saved = self.settings.save();
+        let saved = self.save_settings();
         self.modal = Modal::None;
         if self.backend.is_none() {
             self.active = new;

@@ -4,6 +4,8 @@ use super::machine::{DiskSpec, MachineConfig, Program};
 use crate::audio::AudioOpts;
 use crate::util::{parse_bytes, parse_ram};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU8;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -19,6 +21,8 @@ pub struct Settings {
     pub disk_size: String,
     /// Play the sound device through the host's player.
     pub audio_play: bool,
+    /// How loud the live sound is, in percent (0 to 100). It changes while the machine runs.
+    pub volume: String,
     /// Also write the sound to this WAV file (empty: don't).
     pub wav: String,
     /// Run a program as soon as it is loaded.
@@ -38,6 +42,7 @@ impl Default for Settings {
             disk: String::new(),
             disk_size: "1M".into(),
             audio_play: false,
+            volume: "100".into(),
             wav: String::new(),
             autorun: false,
             snapshot: "pebble.snap".into(),
@@ -68,6 +73,7 @@ impl Settings {
         } else {
             None
         };
+        let volume = self.volume_percent()?;
         Ok(MachineConfig {
             program,
             ram,
@@ -75,11 +81,20 @@ impl Settings {
             disk: self.disk_spec()?,
             audio: AudioOpts {
                 play: self.audio_play,
+                volume: Arc::new(AtomicU8::new(volume)),
                 wav: (!self.wav.trim().is_empty()).then(|| expand_tilde(self.wav.trim()).to_string_lossy().into_owned()),
             },
             restore,
             autorun: self.autorun,
         })
+    }
+
+    /// The volume as a number from 0 to 100.
+    pub fn volume_percent(&self) -> Result<u8, String> {
+        match self.volume.trim().trim_end_matches('%').trim().parse::<u8>() {
+            Ok(n) if n <= 100 => Ok(n),
+            _ => Err(format!("Volume: '{}' is not a number from 0 to 100", self.volume)),
+        }
     }
 
     /// The disk to attach, if one is set; a missing file is created at `disk_size`.
@@ -148,6 +163,7 @@ impl Settings {
                 "disk" => s.disk = v,
                 "disk_size" => s.disk_size = v,
                 "audio_play" => s.audio_play = b,
+                "volume" => s.volume = v,
                 "wav" => s.wav = v,
                 "autorun" => s.autorun = b,
                 "snapshot" => s.snapshot = v,
@@ -160,18 +176,23 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "# Pebble's settings (written by the terminal interface)\nram={}\nsteps_timer={}\nsteps_per_tick={}\ndisk={}\ndisk_size={}\naudio_play={}\nwav={}\nautorun={}\nsnapshot={}\nlast_dir={}\n",
-            self.ram, self.steps_timer, self.steps_per_tick, self.disk, self.disk_size, self.audio_play, self.wav, self.autorun, self.snapshot, self.last_dir
+            "# Pebble's settings (written by the terminal interface)\nram={}\nsteps_timer={}\nsteps_per_tick={}\ndisk={}\ndisk_size={}\naudio_play={}\nvolume={}\nwav={}\nautorun={}\nsnapshot={}\nlast_dir={}\n",
+            self.ram, self.steps_timer, self.steps_per_tick, self.disk, self.disk_size, self.audio_play, self.volume, self.wav, self.autorun, self.snapshot, self.last_dir
         )
     }
 
     /// Write the settings file; a failure is returned as text but is never fatal.
     pub fn save(&self) -> Result<(), String> {
-        let Some(path) = Settings::config_path() else { return Ok(()) };
+        self.save_to(Settings::config_path().as_deref())
+    }
+
+    /// Write the settings to `path` (nowhere if there is none).
+    pub fn save_to(&self, path: Option<&Path>) -> Result<(), String> {
+        let Some(path) = path else { return Ok(()) };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        std::fs::write(&path, self.to_text()).map_err(|e| format!("{}: {e}", path.display()))
+        std::fs::write(path, self.to_text()).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -185,13 +206,24 @@ pub enum Field {
     Disk,
     DiskSize,
     Audio,
+    Volume,
     Wav,
     Autorun,
     Snapshot,
 }
 
-pub const FIELDS: [Field; 9] =
-    [Field::Ram, Field::Timer, Field::Steps, Field::Disk, Field::DiskSize, Field::Audio, Field::Wav, Field::Autorun, Field::Snapshot];
+pub const FIELDS: [Field; 10] = [
+    Field::Ram,
+    Field::Timer,
+    Field::Steps,
+    Field::Disk,
+    Field::DiskSize,
+    Field::Audio,
+    Field::Volume,
+    Field::Wav,
+    Field::Autorun,
+    Field::Snapshot,
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -212,6 +244,7 @@ impl Field {
             Field::Disk => "Disk image",
             Field::DiskSize => "New disk size",
             Field::Audio => "Play sound",
+            Field::Volume => "Volume (%)",
             Field::Wav => "Also write sound to",
             Field::Autorun => "Run at once",
             Field::Snapshot => "Snapshot file",
@@ -220,7 +253,7 @@ impl Field {
 
     pub fn kind(self) -> Kind {
         match self {
-            Field::Ram | Field::Steps | Field::DiskSize => Kind::Text,
+            Field::Ram | Field::Steps | Field::DiskSize | Field::Volume => Kind::Text,
             Field::Disk | Field::Wav | Field::Snapshot => Kind::Path,
             Field::Audio | Field::Autorun => Kind::Bool,
             Field::Timer => Kind::Choice,
@@ -234,7 +267,8 @@ impl Field {
             Field::Steps => "Only with the instruction count timer: how many instructions make one tick.",
             Field::Disk => "A disk image to attach (empty for none). Takes effect at once, without a restart.",
             Field::DiskSize => "The size of the image if the file above does not exist yet (e.g. 1M).",
-            Field::Audio => "Play the sound device through paplay, pw-cat, aplay or ffplay. Restarts the machine.",
+            Field::Audio => "Play the sound live: straight to ALSA, else through paplay, pw-cat, aplay or ffplay. Restarts the machine.",
+            Field::Volume => "0 to 100. Takes effect at once; it does not change what is written to a WAV file.",
             Field::Wav => "Write the sound device's output to a 16-bit mono WAV file. Restarts the machine.",
             Field::Autorun => "Start running as soon as a program is loaded, instead of paused at its first instruction.",
             Field::Snapshot => "The file the Save and Load snapshot commands offer first.",
@@ -270,6 +304,7 @@ impl SettingsDlg {
         Some(match f {
             Field::Ram => &mut self.s.ram,
             Field::Steps => &mut self.s.steps_per_tick,
+            Field::Volume => &mut self.s.volume,
             Field::Disk => &mut self.s.disk,
             Field::DiskSize => &mut self.s.disk_size,
             Field::Wav => &mut self.s.wav,
@@ -282,6 +317,7 @@ impl SettingsDlg {
         match f {
             Field::Ram => self.s.ram.clone(),
             Field::Steps => self.s.steps_per_tick.clone(),
+            Field::Volume => self.s.volume.clone(),
             Field::Disk => self.s.disk.clone(),
             Field::DiskSize => self.s.disk_size.clone(),
             Field::Wav => self.s.wav.clone(),

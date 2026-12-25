@@ -184,6 +184,9 @@ pub struct Snapshot {
     /// The latest message from a save, load or disk change; `note_seq` changes when there is a new one.
     pub note: String,
     pub note_seq: u64,
+    /// Where the sound goes ("ALSA default"; empty when it goes nowhere), and how often it has had a gap.
+    pub sound: String,
+    pub sound_glitches: u64,
 }
 
 pub enum Cmd {
@@ -585,6 +588,8 @@ impl Machine {
             epoch: self.epoch,
             note: self.note.clone(),
             note_seq: self.note_seq,
+            sound: self.cpu.audio().outputs().join(", "),
+            sound_glitches: self.cpu.audio().glitches(),
         }
     }
 

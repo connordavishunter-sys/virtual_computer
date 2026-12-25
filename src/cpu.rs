@@ -882,7 +882,8 @@ impl Cpu {
             }
             let kbd_on = self.bus.kbd_ctrl & KBD_IRQ_EN != 0;
             let timer_src = self.mie & MIP_MTIP != 0 && self.bus.mtimecmp != u64::MAX;
-            let dev_src = self.mie & (MIP_SEIP | MIP_MEIP) != 0 && (self.bus.pit_next.is_some() || kbd_on);
+            let pcm_on = self.bus.pcm_wakes_wfi();
+            let dev_src = self.mie & (MIP_SEIP | MIP_MEIP) != 0 && (self.bus.pit_next.is_some() || kbd_on || pcm_on);
             if !timer_src && !dev_src {
                 return Err(Fault::WfiDeadlock);
             }
@@ -901,6 +902,11 @@ impl Cpu {
             }
             if let Some(n) = self.bus.pit_next {
                 timeout = timeout.min(n.saturating_duration_since(std::time::Instant::now()));
+            }
+            if pcm_on {
+                // wake when the stream reaches its low-water mark (a little early is fine: the loop looks again)
+                let water = self.bus.pcm_water as usize;
+                timeout = timeout.min(self.bus.audio.until_pcm_at_most(water).max(Duration::from_millis(1)));
             }
             if kbd_on {
                 self.bus.kbd.wait(timeout);
@@ -1539,8 +1545,11 @@ impl Cpu {
         b.msip = msip;
         b.plic = plic;
         // sound is not part of a snapshot: whatever was playing stops
-        b.audio.stop();
+        b.audio.reset();
         b.audio_status = 0;
+        b.pcm_status = 0;
+        b.pcm_ctrl = 0;
+        b.pcm_water = 0;
         if b.kbd_ctrl & KBD_IRQ_EN != 0 {
             b.kbd.poll();
         }
