@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "A 64-bit RISC-V (RV64IMAC, Sv39) virtual computer with a console, keyboard, timer, disk, sound and display"
 
+[dependencies]
+ratatui = "0.30.2"
+
 [lib]
 name = "pebble"
 path = "src/lib.rs"

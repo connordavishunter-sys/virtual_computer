@@ -542,6 +542,36 @@ impl Cpu {
         Err(page_fault)
     }
 
+    /// The physical address `va` maps to as the program running now would see it, without
+    /// changing anything (no accessed or dirty bits, no TLB fill, no faults). None if it is not
+    /// mapped. In machine mode, or with paging off, addresses are physical.
+    pub fn debug_translate(&self, va: u64) -> Option<u64> {
+        if self.prv == PRV_M || self.satp >> 60 == 0 {
+            return Some(va);
+        }
+        if ((va as i64) << 25 >> 25) as u64 != va {
+            return None;
+        }
+        let mut table = (self.satp & ((1 << 44) - 1)) << 12;
+        for level in (0..3u32).rev() {
+            let pte_addr = table + ((va >> (12 + 9 * level)) & 0x1FF) * 8;
+            let r = self.bus.ram_range(pte_addr, 8)?;
+            let pte = u64::from_le_bytes(self.bus.ram[r].try_into().ok()?);
+            if pte & PTE_V == 0 {
+                return None;
+            }
+            let ppn = (pte >> 10) & ((1 << 44) - 1);
+            if pte & (PTE_R | PTE_X) == 0 {
+                table = ppn << 12;
+                continue;
+            }
+            let low = (1u64 << (9 * level)) - 1;
+            let phys_ppn = (ppn & !low) | ((va >> 12) & low);
+            return Some((phys_ppn << 12) | (va & 0xFFF));
+        }
+        None
+    }
+
     fn is_io(&self, pa: u64) -> bool {
         pa.wrapping_sub(RAM_BASE) >= self.bus.ram.len() as u64
     }

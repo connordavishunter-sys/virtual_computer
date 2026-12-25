@@ -1,0 +1,955 @@
+//! The terminal interface: menus, mouse, dialogs, the file picker, settings and the debugger,
+//! driven through the same key and mouse handlers the real terminal uses and drawn into a
+//! test buffer.
+
+mod common;
+
+use common::*;
+use pebble::platform::{CON_OUT, DEV_BASE, KBD_DATA, KBD_STATUS, RAM_BASE};
+use pebble::tui::app::{base64, key_bytes, Action, Focus, Hit, Modal, MENUS};
+use pebble::tui::console::Console;
+use pebble::tui::picker::{Outcome, Picker, Purpose};
+use pebble::tui::settings::Settings;
+use pebble::tui::{ui, App, Launch};
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::Terminal;
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+// ------------------------------------------------------------------ helpers
+
+static CONFIG: Once = Once::new();
+
+/// A fresh scratch folder. The settings file is pointed at one of them, once, so no test
+/// touches the real one.
+fn tmp(name: &str) -> PathBuf {
+    CONFIG.call_once(|| {
+        let d = std::env::temp_dir().join(format!("pebble-tui-config-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::env::set_var("PEBBLE_CONFIG", d.join("config"));
+    });
+    let d = std::env::temp_dir().join(format!("pebble-tui-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn config_file() -> PathBuf {
+    Settings::config_path().unwrap()
+}
+
+/// Print "hi", then echo every key that is typed.
+fn echo_program() -> Vec<u8> {
+    bytes(&[
+        lui(T0, (DEV_BASE >> 12) as u32),
+        addi(A0, ZERO, 'h' as i32),
+        sb(T0, A0, CON_OUT as i32),
+        addi(A0, ZERO, 'i' as i32),
+        sb(T0, A0, CON_OUT as i32),
+        addi(A0, ZERO, '\n' as i32),
+        sb(T0, A0, CON_OUT as i32),
+        // loop:
+        lw(T1, T0, KBD_STATUS as i32),
+        i_type(0x13, T1, 7, T1, 1), // andi t1, t1, 1
+        beq(T1, ZERO, -8),
+        ld(A0, T0, KBD_DATA as i32),
+        sb(T0, A0, CON_OUT as i32),
+        jal(ZERO, -20),
+    ])
+}
+
+fn settings_for(dir: &Path, autorun: bool) -> Settings {
+    Settings { autorun, last_dir: dir.to_string_lossy().into_owned(), ..Settings::default() }
+}
+
+fn app_with(dir: &Path, autorun: bool) -> App {
+    let prog = dir.join("echo.bin");
+    std::fs::write(&prog, echo_program()).unwrap();
+    App::new(Launch { settings: settings_for(dir, autorun), program: Some(prog.to_string_lossy().into_owned()), restore: None }).unwrap()
+}
+
+fn empty_app(dir: &Path) -> App {
+    App::new(Launch { settings: settings_for(dir, false), ..Launch::default() }).unwrap()
+}
+
+fn render(app: &mut App, w: u16, h: u16) -> Vec<String> {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| ui::draw(f, app)).unwrap();
+    let buf = t.backend().buffer().clone();
+    (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect()
+}
+
+fn screen(app: &mut App) -> String {
+    render(app, 120, 40).join("\n")
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.on_key(key(code));
+}
+
+fn typed(app: &mut App, s: &str) {
+    for c in s.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+fn mouse(app: &mut App, kind: MouseEventKind, col: u16, row: u16) {
+    app.on_mouse(MouseEvent { kind, column: col, row, modifiers: KeyModifiers::NONE });
+}
+
+fn click_at(app: &mut App, col: u16, row: u16) {
+    mouse(app, MouseEventKind::Down(MouseButton::Left), col, row);
+}
+
+/// Click the first thing drawn that is `hit` (the screen must have been drawn since it appeared).
+fn click_hit(app: &mut App, hit: Hit) {
+    let (r, _) = *app.hits.iter().rev().find(|(_, h)| *h == hit).unwrap_or_else(|| panic!("nothing on screen for {hit:?}"));
+    click_at(app, r.x, r.y);
+}
+
+fn wait(app: &mut App, what: &str, mut ok: impl FnMut(&App) -> bool) {
+    let start = Instant::now();
+    loop {
+        app.refresh();
+        if ok(app) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn has(s: &str, text: &str) -> bool {
+    s.contains(text)
+}
+
+// ------------------------------------------------------------------ the first screen and the menus
+
+#[test]
+fn it_starts_on_a_welcome_screen_with_a_menu_bar() {
+    let dir = tmp("welcome");
+    let mut app = empty_app(&dir);
+    let lines = render(&mut app, 100, 30);
+    let bar = &lines[0];
+    for title in ["File", "Edit", "Machine", "View", "Help"] {
+        assert!(has(bar, title), "menu bar: {bar:?}");
+    }
+    let s = lines.join("\n");
+    assert!(has(&s, "No program is loaded."), "{s}");
+    assert!(has(&s, "Open a program..."), "{s}");
+    assert!(app.backend.is_none());
+}
+
+#[test]
+fn clicking_a_menu_title_opens_it_and_clicking_an_item_runs_it() {
+    let dir = tmp("menus");
+    let mut app = empty_app(&dir);
+    render(&mut app, 100, 30);
+    click_hit(&mut app, Hit::MenuTitle(0));
+    let s = render(&mut app, 100, 30).join("\n");
+    for item in ["Open program...", "Attach disk...", "Save snapshot...", "Settings...", "Quit"] {
+        assert!(has(&s, item), "File menu: {s}");
+    }
+    // a disabled item is drawn but cannot be clicked
+    assert!(!app.hits.iter().any(|(_, h)| *h == Hit::MenuItem(0, 6)), "Save snapshot needs a machine");
+    click_hit(&mut app, Hit::MenuItem(0, 0));
+    assert!(app.menu.is_none());
+    let s = render(&mut app, 100, 30).join("\n");
+    assert!(has(&s, "Open program (flat binary or ELF)") && has(&s, "Folder"), "{s}");
+}
+
+#[test]
+fn moving_over_another_title_switches_menus_and_a_click_elsewhere_closes_them() {
+    let dir = tmp("hover");
+    let mut app = empty_app(&dir);
+    render(&mut app, 100, 30);
+    click_hit(&mut app, Hit::MenuTitle(0));
+    render(&mut app, 100, 30);
+    let (r, _) = *app.hits.iter().find(|(_, h)| *h == Hit::MenuTitle(3)).unwrap();
+    mouse(&mut app, MouseEventKind::Moved, r.x, r.y);
+    let s = render(&mut app, 100, 30).join("\n");
+    assert!(has(&s, "Console only") && !has(&s, "Attach disk"), "{s}");
+    click_at(&mut app, 50, 15);
+    assert!(app.menu.is_none());
+}
+
+#[test]
+fn the_keyboard_reaches_every_menu() {
+    let dir = tmp("keys");
+    let mut app = empty_app(&dir);
+    press(&mut app, KeyCode::F(10));
+    assert_eq!(app.menu.map(|m| m.menu), Some(0));
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    let s = render(&mut app, 100, 30).join("\n");
+    assert!(has(&s, "Run / continue") && has(&s, "Step 10"), "{s}");
+    // the machine menu has nothing to do without a machine: no item can be lit
+    press(&mut app, KeyCode::Esc);
+    assert!(app.menu.is_none());
+    app.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT));
+    assert_eq!(app.menu.map(|m| m.menu), Some(3));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::F(10));
+    press(&mut app, KeyCode::Enter); // Open program...
+    assert!(matches!(app.modal, Modal::Picker(..)));
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(app.modal, Modal::None));
+    app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+    assert!(app.quit);
+}
+
+#[test]
+fn the_menu_definitions_have_unique_hot_keys_and_no_dead_items() {
+    let hot: Vec<char> = MENUS.iter().map(|m| m.hot).collect();
+    for (i, c) in hot.iter().enumerate() {
+        assert!(!hot[..i].contains(c), "two menus use Alt-{c}");
+    }
+    for m in &MENUS {
+        assert!(m.title.to_lowercase().starts_with(m.hot));
+        assert!(m.items.iter().any(|i| i.action.is_some()));
+    }
+    // every action is in some menu
+    let all = [Action::OpenProgram, Action::Quit, Action::Run, Action::Reset, Action::GotoAddress, Action::FollowPc, Action::About];
+    for a in all {
+        assert!(MENUS.iter().any(|m| m.items.iter().any(|i| i.action == Some(a))), "{a:?}");
+    }
+}
+
+// ------------------------------------------------------------------ the file picker
+
+#[test]
+fn the_file_picker_browses_and_a_double_click_loads_the_program() {
+    let dir = tmp("picker");
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("echo.bin"), echo_program()).unwrap();
+    std::fs::write(dir.join(".secret"), b"x").unwrap();
+    let mut app = App::new(Launch { settings: Settings { autorun: true, last_dir: dir.to_string_lossy().into_owned(), ..Settings::default() }, ..Launch::default() }).unwrap();
+    press(&mut app, KeyCode::F(3));
+    let s = screen(&mut app);
+    assert!(has(&s, "sub/") && has(&s, "echo.bin") && has(&s, ".."), "{s}");
+    assert!(!has(&s, ".secret"), "hidden files start hidden");
+    click_hit(&mut app, Hit::PickHidden);
+    let s = screen(&mut app);
+    assert!(has(&s, ".secret"), "{s}");
+    // enter the folder and come back with the mouse
+    let sub = app.hits.iter().find_map(|(_, h)| matches!(h, Hit::PickRow(_)).then_some(*h)).unwrap();
+    let row = app.hits.iter().filter_map(|(_, h)| if let Hit::PickRow(i) = h { Some(*i) } else { None }).collect::<Vec<_>>();
+    assert!(row.len() >= 4, "{row:?} {sub:?}");
+    let sub_idx = match &app.modal {
+        Modal::Picker(p, _) => p.entries.iter().position(|e| e.name == "sub").unwrap(),
+        _ => panic!("no picker"),
+    };
+    click_hit(&mut app, Hit::PickRow(sub_idx));
+    click_hit(&mut app, Hit::PickRow(sub_idx));
+    let s = screen(&mut app);
+    assert!(has(&s, "pebble-tui-") && has(&s, "picker/sub"), "now inside sub: {s}");
+    click_hit(&mut app, Hit::PickUp);
+    // pick the program with a double click
+    screen(&mut app);
+    let idx = match &app.modal {
+        Modal::Picker(p, _) => p.entries.iter().position(|e| e.name == "echo.bin").unwrap(),
+        _ => panic!("no picker"),
+    };
+    click_hit(&mut app, Hit::PickRow(idx));
+    click_hit(&mut app, Hit::PickRow(idx));
+    assert!(matches!(app.modal, Modal::None), "double click opens the file");
+    assert!(app.backend.is_some());
+    wait(&mut app, "the program's output", |a| a.console.text().contains("hi"));
+    let s = screen(&mut app);
+    assert!(has(&s, "Registers") && has(&s, "Disassembly") && has(&s, "Console"), "{s}");
+    assert!(has(&s, "RUNNING"), "{s}");
+    assert_eq!(app.settings.last_dir, dir.to_string_lossy());
+}
+
+#[test]
+fn the_picker_lists_folders_first_completes_names_and_checks_what_you_type() {
+    let dir = tmp("picker2");
+    std::fs::create_dir(dir.join("zdir")).unwrap();
+    std::fs::write(dir.join("alpha.bin"), b"a").unwrap();
+    std::fs::write(dir.join("beta.bin"), vec![0; 2048]).unwrap();
+    let mut p = Picker::new("t", Purpose::Program, &dir, "");
+    let names: Vec<&str> = p.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["..", "zdir", "alpha.bin", "beta.bin"]);
+    // typing selects the first match, Tab completes, Enter chooses
+    p.key(key(KeyCode::Char('b')));
+    assert_eq!(p.sel, 3);
+    p.key(key(KeyCode::Tab));
+    assert_eq!(p.name, "beta.bin");
+    match p.key(key(KeyCode::Enter)) {
+        Outcome::Chosen(path) => assert!(path.ends_with("beta.bin")),
+        _ => panic!("should have chosen"),
+    }
+    // a file that is not there cannot be opened but can be saved
+    let mut p = Picker::new("t", Purpose::Program, &dir, "nope.bin");
+    assert!(matches!(p.accept(), Outcome::Open));
+    assert!(p.error.contains("no such file"), "{}", p.error);
+    let mut p = Picker::new("t", Purpose::SaveSnapshot, &dir, "new.snap");
+    assert!(matches!(p.accept(), Outcome::Chosen(c) if c.ends_with("new.snap")));
+    // a suggested name is replaced by the first thing typed
+    let mut p = Picker::new("t", Purpose::SaveSnapshot, &dir, "suggested.snap");
+    p.key(key(KeyCode::Char('x')));
+    assert_eq!(p.name, "x");
+    p.key(key(KeyCode::Char('y')));
+    assert_eq!(p.name, "xy");
+    let mut p = Picker::new("t", Purpose::SaveSnapshot, &dir, "suggested.snap");
+    p.key(key(KeyCode::Backspace));
+    assert_eq!(p.name, "", "Backspace clears a suggestion at once");
+    assert!(p.dir.to_string_lossy().ends_with("picker2"), "and does not leave the folder");
+    let mut p = Picker::new("t", Purpose::SaveSnapshot, &dir, "missing/new.snap");
+    assert!(matches!(p.accept(), Outcome::Open));
+    assert!(p.error.contains("does not exist"), "{}", p.error);
+    // a folder name enters it; Backspace on an empty name goes up
+    let mut p = Picker::new("t", Purpose::Program, &dir, "zdir");
+    assert!(matches!(p.accept(), Outcome::Open));
+    assert!(p.dir.ends_with("zdir"));
+    p.key(key(KeyCode::Backspace));
+    assert!(p.dir.to_string_lossy().ends_with("picker2"), "{:?}", p.dir);
+    assert_eq!(p.entries[p.sel].name, "zdir", "the folder we left is selected");
+    assert!(matches!(p.key(key(KeyCode::Esc)), Outcome::Cancel));
+}
+
+// ------------------------------------------------------------------ running a program
+
+#[test]
+fn a_program_runs_prints_and_hears_the_keyboard() {
+    let dir = tmp("run");
+    let mut app = app_with(&dir, true);
+    wait(&mut app, "hi", |a| a.console.text() == "hi");
+    // keys go to the program when the console has the focus
+    assert_eq!(app.focus, Focus::Console);
+    typed(&mut app, "ok");
+    press(&mut app, KeyCode::Enter);
+    wait(&mut app, "the echo", |a| a.console.text() == "hi\nok");
+    let s = screen(&mut app);
+    assert!(has(&s, "hi") && has(&s, "ok"), "{s}");
+    // pasting types too
+    app.on_paste("a\r\nb".into());
+    wait(&mut app, "the pasted text", |a| a.console.text().ends_with("\na\nb"));
+    // copy puts the text in the clipboard
+    app.do_action(Action::CopyConsole);
+    assert!(app.clipboard.as_deref().is_some_and(|t| t.starts_with("hi\nok")));
+    app.do_action(Action::ClearConsole);
+    assert_eq!(app.console.text(), "");
+}
+
+#[test]
+fn stepping_breakpoints_and_the_register_view() {
+    let dir = tmp("step");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    let s = screen(&mut app);
+    assert!(has(&s, "PAUSED"), "{s}");
+    assert!(has(&s, "lui t0, 0x11000") || has(&s, "lui t0"), "disassembly of the first instruction: {s}");
+    let pc0 = app.snap.as_ref().unwrap().pc;
+    assert_eq!(pc0, RAM_BASE);
+    press(&mut app, KeyCode::F(7)); // step
+    wait(&mut app, "one step", |a| a.snap.as_ref().unwrap().pc == RAM_BASE + 4);
+    let s = screen(&mut app);
+    assert!(has(&s, "t0   0000000011000000"), "the register changed: {s}");
+    // click the address of the 4th instruction to put a breakpoint there
+    let target = RAM_BASE + 12;
+    click_hit(&mut app, Hit::DisGutter(target));
+    wait(&mut app, "the breakpoint", |a| a.snap.as_ref().unwrap().breakpoints == vec![target]);
+    assert!(has(&screen(&mut app), "●"));
+    assert!(app.msg.is_empty() || app.msg == "loaded echo.bin" || app.msg.is_empty());
+    press(&mut app, KeyCode::F(5)); // run
+    wait(&mut app, "the breakpoint to hit", |a| a.snap.as_ref().unwrap().pc == target && a.snap.as_ref().unwrap().why.starts_with("breakpoint"));
+    let s = screen(&mut app);
+    assert!(has(&s, "PAUSED  breakpoint at"), "the status says why it stopped, not what was loaded: {s}");
+    // clicking it again takes it away
+    click_hit(&mut app, Hit::DisGutter(target));
+    wait(&mut app, "the breakpoint to go", |a| a.snap.as_ref().unwrap().breakpoints.is_empty());
+    // reset starts over
+    press(&mut app, KeyCode::F(9));
+    wait(&mut app, "the reset", |a| a.snap.as_ref().unwrap().pc == RAM_BASE && a.snap.as_ref().unwrap().steps == 0);
+    // the console is cleared by a reset, the program prints again when run
+    press(&mut app, KeyCode::F(5));
+    wait(&mut app, "hi again", |a| a.console.text() == "hi");
+    press(&mut app, KeyCode::F(6)); // pause
+    wait(&mut app, "pause", |a| a.snap.as_ref().unwrap().state == pebble::tui::machine::RunState::Paused);
+}
+
+#[test]
+fn the_debugger_panes_take_keys_and_the_wheel() {
+    let dir = tmp("panes");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    screen(&mut app);
+    // F2 moves the focus from the console to the disassembly, then memory
+    press(&mut app, KeyCode::F(2));
+    assert_eq!(app.focus, Focus::Disasm);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.focus, Focus::Memory);
+    let before = app.mem_addr;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.mem_addr, before + app.mem_bpr as u64);
+    press(&mut app, KeyCode::PageDown);
+    assert!(app.mem_addr > before + 2 * app.mem_bpr as u64);
+    press(&mut app, KeyCode::Home);
+    assert_eq!(app.mem_addr, RAM_BASE);
+    // the wheel over the memory pane
+    let (r, _) = *app.hits.iter().find(|(_, h)| *h == Hit::Pane(Focus::Memory)).unwrap();
+    mouse(&mut app, MouseEventKind::ScrollDown, r.x + 2, r.y + 2);
+    assert_eq!(app.mem_addr, RAM_BASE + 3 * app.mem_bpr as u64);
+    // the disassembly scrolls by instructions and '.' follows the pc again
+    let (r, _) = *app.hits.iter().find(|(_, h)| *h == Hit::Pane(Focus::Disasm)).unwrap();
+    mouse(&mut app, MouseEventKind::ScrollDown, r.x + 2, r.y + 2);
+    wait(&mut app, "the listing to move", |a| a.dis_anchor == Some(RAM_BASE + 12));
+    press(&mut app, KeyCode::F(2)); // memory -> console
+    assert_eq!(app.focus, Focus::Console);
+    app.do_action(Action::FollowPc);
+    assert_eq!(app.dis_anchor, None);
+    // click focuses a pane
+    let (r, _) = *app.hits.iter().find(|(_, h)| *h == Hit::Pane(Focus::Memory)).unwrap();
+    click_at(&mut app, r.x + 3, r.y + 3);
+    assert_eq!(app.focus, Focus::Memory);
+}
+
+#[test]
+fn go_to_address_takes_numbers_labels_and_registers() {
+    let dir = tmp("goto");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    screen(&mut app);
+    assert_eq!(app.eval_address("0x80000010"), Ok(0x8000_0010));
+    assert_eq!(app.eval_address("pc"), Ok(RAM_BASE));
+    assert_eq!(app.eval_address("pc+8"), Ok(RAM_BASE + 8));
+    assert_eq!(app.eval_address("sp"), Ok(RAM_BASE + (16 << 20)));
+    assert_eq!(app.eval_address("sp-16"), Ok(RAM_BASE + (16 << 20) - 16));
+    assert!(app.eval_address("nonsense").is_err());
+    assert!(app.eval_address("").is_err());
+    press(&mut app, KeyCode::F(2));
+    press(&mut app, KeyCode::Tab); // memory
+    typed(&mut app, "g");
+    assert!(matches!(app.modal, Modal::Prompt(_)));
+    typed(&mut app, "0x80000123");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::None));
+    assert_eq!(app.mem_addr, 0x8000_0120, "rounded down to a row");
+    wait(&mut app, "the memory view", |a| a.snap.as_ref().unwrap().mem_addr == 0x8000_0120);
+    assert!(has(&screen(&mut app), "Memory @ 0x80000120"));
+    // outside RAM is refused, and the dialog stays to say so
+    typed(&mut app, "g");
+    typed(&mut app, "0x1000");
+    press(&mut app, KeyCode::Enter);
+    let s = screen(&mut app);
+    assert!(has(&s, "is not in RAM"), "{s}");
+    press(&mut app, KeyCode::Esc);
+    // a breakpoint from the prompt
+    app.do_action(Action::AddBreakpoint);
+    typed(&mut app, "0x80000008");
+    press(&mut app, KeyCode::Enter);
+    wait(&mut app, "the breakpoint", |a| a.snap.as_ref().unwrap().breakpoints == vec![0x8000_0008]);
+    app.do_action(Action::ClearBreakpoints);
+    wait(&mut app, "no breakpoints", |a| a.snap.as_ref().unwrap().breakpoints.is_empty());
+}
+
+#[test]
+fn the_view_menu_changes_what_is_shown() {
+    let dir = tmp("view");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    app.do_action(Action::LowerCsrs);
+    let s = screen(&mut app);
+    assert!(has(&s, "CSRs") && has(&s, "mstatus") && has(&s, "satp"), "{s}");
+    app.do_action(Action::LowerScreen);
+    let s = screen(&mut app);
+    assert!(has(&s, "has not turned the display on"), "{s}");
+    app.do_action(Action::LayoutConsole);
+    let s = screen(&mut app);
+    assert!(!has(&s, "Registers") && !has(&s, "Disassembly") && has(&s, "Console"), "{s}");
+    app.do_action(Action::LayoutScreen);
+    assert!(has(&screen(&mut app), "Display"));
+    app.do_action(Action::LayoutDebugger);
+    assert!(has(&screen(&mut app), "Registers"));
+    // a narrow terminal drops the right column instead of breaking
+    let s = render(&mut app, 60, 20).join("\n");
+    assert!(has(&s, "Console") && has(&s, "Disassembly") && !has(&s, "Registers"), "{s}");
+}
+
+// ------------------------------------------------------------------ settings and disks
+
+#[test]
+fn the_settings_dialog_checks_values_applies_them_and_remembers_them() {
+    let dir = tmp("settings");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.as_ref().is_some_and(|s| s.ram == 16 << 20));
+    app.do_action(Action::Settings);
+    let s = screen(&mut app);
+    for label in ["RAM size", "Timer runs on", "Disk image", "Play sound", "Snapshot file", "[Browse]"] {
+        assert!(has(&s, label), "{label}: {s}");
+    }
+    // a bad value is reported and the dialog stays open
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Backspace);
+    }
+    typed(&mut app, "xyz");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::Settings(_)));
+    assert!(has(&screen(&mut app), "invalid size"), "{}", screen(&mut app));
+    app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    typed(&mut app, "32M");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::None));
+    wait(&mut app, "the bigger machine", |a| a.snap.as_ref().is_some_and(|s| s.ram == 32 << 20));
+    assert_eq!(app.settings.ram, "32M");
+    assert!(app.msg.contains("restarted"), "{}", app.msg);
+    let saved = std::fs::read_to_string(config_file()).unwrap();
+    assert!(saved.contains("ram=32M"), "{saved}");
+    // clicking toggles a yes/no field and the timer choice; Cancel throws the changes away
+    app.do_action(Action::Settings);
+    screen(&mut app);
+    let timer = pebble::tui::settings::FIELDS.iter().position(|f| *f == pebble::tui::settings::Field::Timer).unwrap();
+    click_hit(&mut app, Hit::SetField(timer));
+    assert!(has(&screen(&mut app), "instruction count"));
+    click_hit(&mut app, Hit::SetCancel);
+    assert!(matches!(app.modal, Modal::None));
+    assert!(!app.settings.steps_timer);
+    // a timer in instructions needs a positive count
+    app.do_action(Action::Settings);
+    screen(&mut app);
+    click_hit(&mut app, Hit::SetField(timer));
+    press(&mut app, KeyCode::Tab);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Backspace);
+    }
+    typed(&mut app, "0");
+    press(&mut app, KeyCode::Enter);
+    assert!(has(&screen(&mut app), "not a positive number"));
+    click_hit(&mut app, Hit::SetCancel);
+}
+
+#[test]
+fn a_disk_is_attached_with_the_picker_without_restarting_and_detached_again() {
+    let dir = tmp("disk");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    press(&mut app, KeyCode::F(5));
+    wait(&mut app, "running", |a| a.snap.as_ref().unwrap().state == pebble::tui::machine::RunState::Running);
+    press(&mut app, KeyCode::F(4));
+    assert!(matches!(&app.modal, Modal::Picker(p, None) if p.purpose == Purpose::Disk));
+    typed(&mut app, "new.img");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::None));
+    let path = dir.join("new.img");
+    wait(&mut app, "the disk", |a| a.snap.as_ref().unwrap().disk.as_deref() == Some(path.to_str().unwrap()));
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 1 << 20, "a new disk is made at the configured size");
+    assert_eq!(app.snap.as_ref().unwrap().state, pebble::tui::machine::RunState::Running, "no restart");
+    assert!(app.enabled(Action::DetachDisk));
+    app.do_action(Action::DetachDisk);
+    wait(&mut app, "the disk to go", |a| a.snap.as_ref().unwrap().disk.is_none());
+    assert!(!app.enabled(Action::DetachDisk));
+}
+
+#[test]
+fn settings_can_browse_for_a_file_and_come_back() {
+    let dir = tmp("browse");
+    std::fs::write(dir.join("my.img"), vec![0u8; 4096]).unwrap();
+    let mut app = empty_app(&dir);
+    app.do_action(Action::Settings);
+    screen(&mut app);
+    let disk = pebble::tui::settings::FIELDS.iter().position(|f| *f == pebble::tui::settings::Field::Disk).unwrap();
+    click_hit(&mut app, Hit::SetBrowse(disk));
+    assert!(matches!(&app.modal, Modal::Picker(_, Some(_))));
+    typed(&mut app, "my.img");
+    press(&mut app, KeyCode::Enter);
+    match &app.modal {
+        Modal::Settings(d) => assert!(d.s.disk.ends_with("my.img"), "{}", d.s.disk),
+        _ => panic!("back in the settings"),
+    }
+    // Escape in the picker also returns to the dialog
+    click_hit_after_draw(&mut app, Hit::SetBrowse(disk));
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(app.modal, Modal::Settings(_)));
+}
+
+fn click_hit_after_draw(app: &mut App, hit: Hit) {
+    screen(app);
+    click_hit(app, hit);
+}
+
+// ------------------------------------------------------------------ snapshots
+
+#[test]
+fn snapshots_are_saved_and_loaded_from_the_file_menu() {
+    let dir = tmp("snap");
+    let mut app = app_with(&dir, true);
+    wait(&mut app, "hi", |a| a.console.text() == "hi");
+    typed(&mut app, "q");
+    wait(&mut app, "the echo", |a| a.console.text() == "hi\nq");
+    app.do_action(Action::SaveSnapshot);
+    typed(&mut app, "state.snap");
+    press(&mut app, KeyCode::Enter);
+    wait(&mut app, "the file", |a| a.msg.contains("snapshot written"));
+    assert!(dir.join("state.snap").exists());
+    // reset, then load it back: the machine is where it was
+    press(&mut app, KeyCode::F(9));
+    wait(&mut app, "the reset", |a| a.snap.as_ref().unwrap().steps < 100);
+    app.do_action(Action::LoadSnapshot);
+    typed(&mut app, "state.snap");
+    press(&mut app, KeyCode::Enter);
+    wait(&mut app, "the restore", |a| a.msg.contains("restored"));
+    // opening a program with a snapshot from the command line also works
+    let prog = dir.join("echo.bin");
+    let mut again = App::new(Launch {
+        settings: settings_for(&dir, false),
+        program: Some(prog.to_string_lossy().into_owned()),
+        restore: Some(dir.join("state.snap").to_string_lossy().into_owned()),
+    })
+    .unwrap();
+    wait(&mut again, "the first frame", |a| a.snap.as_ref().is_some_and(|s| s.steps > 100));
+    // and a missing file is an error, not a crash
+    assert!(App::new(Launch { restore: Some("/no/such.snap".into()), program: Some(prog.to_string_lossy().into_owned()), ..Launch::default() }).is_err());
+}
+
+// ------------------------------------------------------------------ pieces
+
+#[test]
+fn keys_become_the_bytes_a_terminal_would_send() {
+    let k = |c, m| key_bytes(&KeyEvent::new(c, m));
+    assert_eq!(k(KeyCode::Char('a'), KeyModifiers::NONE), b"a");
+    assert_eq!(k(KeyCode::Char('c'), KeyModifiers::CONTROL), vec![3]);
+    assert_eq!(k(KeyCode::Char('é'), KeyModifiers::NONE), "é".as_bytes());
+    assert_eq!(k(KeyCode::Enter, KeyModifiers::NONE), b"\n");
+    assert_eq!(k(KeyCode::Backspace, KeyModifiers::NONE), vec![0x7f]);
+    assert_eq!(k(KeyCode::Up, KeyModifiers::NONE), b"\x1b[A");
+    assert_eq!(k(KeyCode::F(1), KeyModifiers::NONE), Vec::<u8>::new());
+}
+
+#[test]
+fn base64_matches_the_standard_vectors() {
+    for (a, b) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+        assert_eq!(base64(a.as_bytes()), b);
+    }
+}
+
+#[test]
+fn the_console_wraps_scrolls_and_handles_carriage_control() {
+    let mut c = Console::new();
+    c.feed(b"hello\r\nwor");
+    c.feed(b"ld\n\xc3"); // a UTF-8 sequence split in two
+    c.feed(b"\xa9!");
+    assert_eq!(c.text(), "hello\nworld\n\u{e9}!");
+    c.feed(b"\rX\x08Y\ttab");
+    assert_eq!(c.text().lines().last().unwrap(), "Y!      tab");
+    let (rows, cursor) = c.view(5, 3, 0);
+    assert_eq!(rows.len(), 3);
+    assert!(cursor.is_some());
+    // scrolled back, the cursor is out of view and older rows show
+    let (back, cursor) = c.view(5, 3, 2);
+    assert_ne!(rows, back);
+    assert!(cursor.is_none());
+    assert!(c.rows_at(5) > c.rows_at(80));
+    c.clear();
+    assert_eq!(c.text(), "");
+}
+
+#[test]
+fn settings_round_trip_through_their_file_and_say_what_needs_a_restart() {
+    let s = Settings { ram: "64M".into(), steps_timer: true, steps_per_tick: "10".into(), disk: "/x/d.img".into(), audio_play: true, wav: "/x/o.wav".into(), autorun: true, snapshot: "s.snap".into(), last_dir: "/x".into(), disk_size: "2M".into() };
+    assert_eq!(Settings::parse(&s.to_text()), s);
+    assert_eq!(Settings::parse("garbage\nram = 8M\nunknown=1"), Settings { ram: "8M".into(), ..Settings::default() });
+    let base = Settings::default();
+    assert!(!base.needs_restart(&Settings { disk: "x".into(), autorun: true, snapshot: "y".into(), ..base.clone() }));
+    assert!(base.needs_restart(&Settings { ram: "32M".into(), ..base.clone() }));
+    assert!(base.needs_restart(&Settings { steps_timer: true, ..base.clone() }));
+    assert!(base.needs_restart(&Settings { audio_play: true, ..base.clone() }));
+    // what is not valid is said so
+    assert!(Settings { ram: "1K".into(), ..base.clone() }.validate().unwrap_err().contains("4096"));
+    assert!(Settings { steps_timer: true, steps_per_tick: "0".into(), ..base.clone() }.validate().is_err());
+    assert!(Settings { disk: "/no/such/dir/x.img".into(), disk_size: "wat".into(), ..base.clone() }.validate().is_err());
+    assert!(base.validate().is_ok());
+}
+
+#[test]
+fn symbols_name_addresses() {
+    use pebble::tui::machine::Symbols;
+    let s = Symbols::new(vec![("main".into(), 0x8000_0000), ("loop".into(), 0x8000_0010), (".L1".into(), 0x8000_0004), ("".into(), 5), ("zero".into(), 0)]);
+    assert_eq!(s.lookup("main"), Some(0x8000_0000));
+    assert_eq!(s.lookup(".L1"), None, "local labels are not shown");
+    assert_eq!(s.at(0x8000_0010), Some("loop"));
+    assert_eq!(s.describe(0x8000_0010), "0x80000010 <loop>");
+    assert_eq!(s.describe(0x8000_0014), "0x80000014 <loop+0x4>");
+    assert_eq!(s.describe(0x10), "0x10");
+}
+
+#[test]
+fn an_elf_program_shows_its_labels_in_the_disassembly() {
+    // an ELF without a symbol table loads and runs, and the listing still works
+    let dir = tmp("elf");
+    let prog = dir.join("p.elf");
+    std::fs::write(&prog, elf(RAM_BASE, &echo_program())).unwrap();
+    let mut app = App::new(Launch { settings: settings_for(&dir, true), program: Some(prog.to_string_lossy().into_owned()), restore: None }).unwrap();
+    wait(&mut app, "hi", |a| a.console.text() == "hi");
+    assert!(has(&screen(&mut app), "beq"), "the loop the program is in");
+}
+
+#[test]
+fn a_program_that_cannot_load_leaves_the_interface_usable() {
+    let dir = tmp("badload");
+    let mut app = empty_app(&dir);
+    let r = app.load_program(&dir.join("missing.bin"), None);
+    assert!(r.is_err());
+    assert!(app.backend.is_none());
+    // too big for the RAM
+    let big = dir.join("big.bin");
+    std::fs::write(&big, vec![0u8; 20 << 20]).unwrap();
+    assert!(app.load_program(&big, None).unwrap_err().contains("do not fit"));
+    assert!(app.backend.is_none());
+    assert!(app.program.is_none(), "a program that failed to load is not remembered");
+    // a good program after a bad one
+    let good = dir.join("echo.bin");
+    std::fs::write(&good, echo_program()).unwrap();
+    app.load_program(&good, None).unwrap();
+    // then a bad one while one is running keeps the running one, still running
+    press(&mut app, KeyCode::F(7));
+    wait(&mut app, "a step", |a| a.snap.as_ref().unwrap().steps == 1);
+    assert!(app.load_program(&big, None).is_err());
+    assert!(app.backend.is_some());
+    assert_eq!(app.snap.as_ref().unwrap().steps, 1, "untouched");
+    assert_eq!(app.program.as_ref().unwrap().name, "echo.bin");
+    assert!(has(&screen(&mut app), "echo.bin"));
+}
+
+#[test]
+fn help_and_about_open_and_close() {
+    let dir = tmp("help");
+    let mut app = empty_app(&dir);
+    press(&mut app, KeyCode::F(1));
+    let s = screen(&mut app);
+    assert!(has(&s, "Keys") && has(&s, "F5 run") && has(&s, "Console pane"), "{s}");
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(app.modal, Modal::None));
+    app.do_action(Action::About);
+    assert!(has(&screen(&mut app), "About Pebble"));
+    click_hit(&mut app, Hit::MsgOk);
+    assert!(matches!(app.modal, Modal::None));
+}
+
+#[test]
+fn quit_from_the_menu_with_the_mouse() {
+    let dir = tmp("quit");
+    let mut app = empty_app(&dir);
+    render(&mut app, 100, 30);
+    click_hit(&mut app, Hit::MenuTitle(0));
+    render(&mut app, 100, 30);
+    let quit = MENUS[0].items.iter().position(|i| i.action == Some(Action::Quit)).unwrap();
+    click_hit(&mut app, Hit::MenuItem(0, quit));
+    assert!(app.quit);
+}
+
+// ------------------------------------------------------------------ robustness
+
+/// A small deterministic random number generator.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+#[test]
+fn drawing_never_panics_at_any_size_in_any_state() {
+    let dir = tmp("sizes");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    let sizes = [(0, 0), (0, 5), (5, 0), (1, 1), (2, 2), (10, 3), (20, 5), (40, 8), (60, 12), (84, 24), (100, 30), (120, 40), (250, 70)];
+    type Setup = Box<dyn Fn(&mut App)>;
+    let mut states: Vec<Setup> = vec![
+        Box::new(|_| {}),
+        Box::new(|a| a.open_menu(0)),
+        Box::new(|a| a.open_menu(4)),
+        Box::new(|a| a.do_action(Action::OpenProgram)),
+        Box::new(|a| a.do_action(Action::Settings)),
+        Box::new(|a| a.do_action(Action::GotoAddress)),
+        Box::new(|a| a.do_action(Action::Keys)),
+        Box::new(|a| a.do_action(Action::LowerCsrs)),
+        Box::new(|a| a.do_action(Action::LowerScreen)),
+        Box::new(|a| a.do_action(Action::LayoutConsole)),
+        Box::new(|a| a.do_action(Action::LayoutScreen)),
+    ];
+    for (i, set) in states.drain(..).enumerate() {
+        // each state starts from a clean slate
+        app.modal = Modal::None;
+        app.menu = None;
+        app.do_action(Action::LayoutDebugger);
+        app.do_action(Action::LowerMemory);
+        set(&mut app);
+        for (w, h) in sizes {
+            let lines = render(&mut app, w, h);
+            assert_eq!(lines.len(), h as usize, "state {i} at {w}x{h}");
+        }
+    }
+    // the welcome screen too
+    let mut empty = empty_app(&dir);
+    for (w, h) in sizes {
+        render(&mut empty, w, h);
+        empty.open_menu(2);
+        render(&mut empty, w, h);
+        empty.menu = None;
+    }
+}
+
+#[test]
+fn random_keys_and_clicks_never_break_the_interface() {
+    let dir = tmp("fuzz");
+    let mut app = app_with(&dir, true);
+    wait(&mut app, "hi", |a| a.console.text().starts_with("hi"));
+    let mut rng = Rng(12345);
+    let codes = [
+        KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right, KeyCode::PageUp, KeyCode::PageDown, KeyCode::Home, KeyCode::End,
+        KeyCode::Tab, KeyCode::BackTab, KeyCode::Esc, KeyCode::Backspace, KeyCode::Delete, KeyCode::Enter,
+        KeyCode::F(1), KeyCode::F(2), KeyCode::F(5), KeyCode::F(6), KeyCode::F(7), KeyCode::F(8), KeyCode::F(9), KeyCode::F(10),
+    ];
+    let (w, h) = (110u16, 36u16);
+    for step in 0..4000 {
+        match rng.below(10) {
+            0..=2 => {
+                let k = if rng.below(3) == 0 {
+                    KeyCode::Char((b'a' + rng.below(26) as u8) as char)
+                } else {
+                    codes[rng.below(codes.len() as u64) as usize]
+                };
+                let mods = [KeyModifiers::NONE, KeyModifiers::NONE, KeyModifiers::ALT, KeyModifiers::SHIFT][rng.below(4) as usize];
+                // Ctrl-Q would end the run, and Enter in a dialog could act on the real file system
+                if !matches!(app.modal, Modal::Picker(..)) || k != KeyCode::Enter {
+                    app.on_key(KeyEvent::new(k, mods));
+                }
+            }
+            3..=7 => {
+                let (c, r) = (rng.below(w as u64) as u16, rng.below(h as u64) as u16);
+                let kind = match rng.below(4) {
+                    0 => MouseEventKind::Down(MouseButton::Left),
+                    1 => MouseEventKind::Moved,
+                    2 => MouseEventKind::ScrollUp,
+                    _ => MouseEventKind::ScrollDown,
+                };
+                if kind == MouseEventKind::Down(MouseButton::Left) && matches!(app.modal, Modal::Picker(..)) {
+                    // a double click in a file picker could pick a real file: single clicks only
+                    app.last_click = None;
+                }
+                mouse(&mut app, kind, c, r);
+            }
+            _ => {
+                render(&mut app, w, h);
+            }
+        }
+        // never leave the scratch folder or write files by accident
+        if let Modal::Picker(..) = app.modal {
+            press(&mut app, KeyCode::Esc);
+        }
+        if app.quit {
+            app.quit = false;
+        }
+        if step % 500 == 0 {
+            app.refresh();
+        }
+    }
+    render(&mut app, w, h);
+    // the machine behind it is still alive and answers
+    app.modal = Modal::None;
+    app.menu = None;
+    wait(&mut app, "a snapshot", |a| a.snap.is_some());
+}
+
+// ------------------------------------------------------------------ the real program in a terminal
+
+/// Run `pebble tui` for real, on a pseudo-terminal made by util-linux's `script`: it must take
+/// the terminal over (alternate screen, mouse), show the interface, take a click, and give the
+/// terminal back when it is told to quit. Skipped where `script` is not the util-linux one.
+#[test]
+fn the_real_program_takes_and_gives_back_the_terminal() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let ok = Command::new("script").arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).contains("util-linux")).unwrap_or(false);
+    if !ok {
+        eprintln!("skipped: no util-linux script");
+        return;
+    }
+    let dir = tmp("pty");
+    let prog = dir.join("echo.bin");
+    std::fs::write(&prog, echo_program()).unwrap();
+    let exe = env!("CARGO_BIN_EXE_pebble");
+    let cmd = format!("stty rows 40 cols 120; exec '{exe}' tui '{}' --run", prog.display());
+    let mut child = Command::new("script")
+        .args(["-qefc", &cmd, "/dev/null"])
+        .env("PEBBLE_CONFIG", dir.join("config"))
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    // a left click on "File", then Escape, then a key for the program, then Ctrl-Q
+    stdin.write_all(b"\x1b[<0;3;1M\x1b[<0;3;1m").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    stdin.write_all(b"\x1b").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    stdin.write_all(b"z").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    stdin.write_all(b"\x11").unwrap();
+    stdin.flush().unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            let _ = child.kill();
+            panic!("pebble did not quit on Ctrl-Q");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(stdin);
+    let out = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
+    assert!(status.success(), "exit status {status:?}");
+    for (what, seq) in [("alternate screen", "\x1b[?1049h"), ("mouse capture", "\x1b[?1000h"), ("mouse released", "\x1b[?1000l"), ("screen given back", "\x1b[?1049l")] {
+        assert!(out.contains(seq), "{what}: {out:?}");
+    }
+    assert!(out.contains("Open program..."), "the click opened the File menu");
+    assert!(out.contains('z'), "the key reached the program and was echoed");
+}
+
+#[test]
+fn an_elf_with_symbols_shows_labels_and_names_the_program_counter() {
+    let dir = tmp("symbols");
+    let elf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/riscv/bin/traps.elf");
+    let mut app = App::new(Launch { settings: settings_for(&dir, false), program: Some(elf_path.to_string_lossy().into_owned()), restore: None }).unwrap();
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    assert!(!app.symbols.is_empty(), "the ELF's symbol table was read");
+    // the entry point is a symbol, so the program counter is exactly on one: this used to crash
+    let s = screen(&mut app);
+    let pc = app.snap.as_ref().unwrap().pc;
+    let name = app.symbols.at(pc).expect("a label at the entry point").to_string();
+    assert!(has(&s, &format!("<{name}>")), "pc is named: {s}");
+    assert!(has(&s, &format!("{name}:")), "and the listing has its label: {s}");
+    // step through a few instructions: the listing keeps up, with labels where the code has them
+    for n in 1..=20 {
+        press(&mut app, KeyCode::F(7));
+        wait(&mut app, "a step", |a| a.snap.as_ref().unwrap().steps == n);
+        screen(&mut app);
+    }
+    // goto takes a label
+    let target = app.symbols.lookup(&name).unwrap();
+    assert_eq!(app.eval_address(&name), Ok(target));
+    assert_eq!(app.eval_address(&format!("{name}+4")), Ok(target + 4));
+}

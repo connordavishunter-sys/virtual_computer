@@ -1,0 +1,333 @@
+//! The emulator's configuration, as the settings dialog edits it and as it is kept on disk.
+
+use super::machine::{DiskSpec, MachineConfig, Program};
+use crate::audio::AudioOpts;
+use crate::util::{parse_bytes, parse_ram};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// RAM size as typed (`16M`).
+    pub ram: String,
+    /// The timer counts instructions instead of following the host clock.
+    pub steps_timer: bool,
+    /// With `steps_timer`: instructions per timer tick.
+    pub steps_per_tick: String,
+    /// The disk image to attach (empty: none).
+    pub disk: String,
+    /// The size to create the disk image with if it does not exist.
+    pub disk_size: String,
+    /// Play the sound device through the host's player.
+    pub audio_play: bool,
+    /// Also write the sound to this WAV file (empty: don't).
+    pub wav: String,
+    /// Run a program as soon as it is loaded.
+    pub autorun: bool,
+    /// The file `Save snapshot` and `Load snapshot` start from.
+    pub snapshot: String,
+    /// The folder the file picker opened last.
+    pub last_dir: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            ram: "16M".into(),
+            steps_timer: false,
+            steps_per_tick: "1".into(),
+            disk: String::new(),
+            disk_size: "1M".into(),
+            audio_play: false,
+            wav: String::new(),
+            autorun: false,
+            snapshot: "pebble.snap".into(),
+            last_dir: String::new(),
+        }
+    }
+}
+
+/// `~` and `~/x` mean the home folder.
+pub fn expand_tilde(p: &str) -> PathBuf {
+    if p == "~" || p.starts_with("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return Path::new(&home).join(p.trim_start_matches('~').trim_start_matches('/'));
+        }
+    }
+    PathBuf::from(p)
+}
+
+impl Settings {
+    /// Check the values and build the machine they describe.
+    pub fn machine(&self, program: Program, restore: Option<Vec<u8>>) -> Result<MachineConfig, String> {
+        let ram = parse_ram(&self.ram).map_err(|e| format!("RAM: {e}"))?;
+        let steps_timer = if self.steps_timer {
+            match self.steps_per_tick.trim().parse::<u64>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => return Err(format!("Instructions per tick: '{}' is not a positive number", self.steps_per_tick)),
+            }
+        } else {
+            None
+        };
+        Ok(MachineConfig {
+            program,
+            ram,
+            steps_timer,
+            disk: self.disk_spec()?,
+            audio: AudioOpts {
+                play: self.audio_play,
+                wav: (!self.wav.trim().is_empty()).then(|| expand_tilde(self.wav.trim()).to_string_lossy().into_owned()),
+            },
+            restore,
+            autorun: self.autorun,
+        })
+    }
+
+    /// The disk to attach, if one is set; a missing file is created at `disk_size`.
+    pub fn disk_spec(&self) -> Result<Option<DiskSpec>, String> {
+        let d = self.disk.trim();
+        if d.is_empty() {
+            return Ok(None);
+        }
+        let path = expand_tilde(d);
+        let create = if path.exists() {
+            None
+        } else {
+            let n = parse_bytes(&self.disk_size).map_err(|e| format!("New disk size: {e}"))?;
+            if n == 0 {
+                return Err("New disk size: must be at least one byte".to_string());
+            }
+            Some(n)
+        };
+        Ok(Some(DiskSpec { path: path.to_string_lossy().into_owned(), create }))
+    }
+
+    /// Check everything the dialog edits (so a bad value is reported before it is kept).
+    pub fn validate(&self) -> Result<(), String> {
+        self.machine(Program { name: String::new(), bytes: Vec::new() }, None).map(|_| ())
+    }
+
+    /// Do the two differ in anything that needs the machine rebuilt (rather than a disk swap)?
+    pub fn needs_restart(&self, other: &Settings) -> bool {
+        self.ram != other.ram
+            || self.steps_timer != other.steps_timer
+            || (self.steps_timer && self.steps_per_tick != other.steps_per_tick)
+            || self.audio_play != other.audio_play
+            || self.wav != other.wav
+    }
+
+    // ---- the file the settings live in
+
+    /// `$PEBBLE_CONFIG`, else `$XDG_CONFIG_HOME/pebble/config`, else `~/.config/pebble/config`.
+    pub fn config_path() -> Option<PathBuf> {
+        if let Some(p) = std::env::var_os("PEBBLE_CONFIG") {
+            return Some(PathBuf::from(p));
+        }
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))?;
+        Some(base.join("pebble").join("config"))
+    }
+
+    pub fn load() -> Settings {
+        Settings::config_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| Settings::parse(&t))
+            .unwrap_or_default()
+    }
+
+    pub fn parse(text: &str) -> Settings {
+        let mut s = Settings::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim().to_string());
+            let b = v == "true";
+            match k {
+                "ram" => s.ram = v,
+                "steps_timer" => s.steps_timer = b,
+                "steps_per_tick" => s.steps_per_tick = v,
+                "disk" => s.disk = v,
+                "disk_size" => s.disk_size = v,
+                "audio_play" => s.audio_play = b,
+                "wav" => s.wav = v,
+                "autorun" => s.autorun = b,
+                "snapshot" => s.snapshot = v,
+                "last_dir" => s.last_dir = v,
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn to_text(&self) -> String {
+        format!(
+            "# Pebble's settings (written by the terminal interface)\nram={}\nsteps_timer={}\nsteps_per_tick={}\ndisk={}\ndisk_size={}\naudio_play={}\nwav={}\nautorun={}\nsnapshot={}\nlast_dir={}\n",
+            self.ram, self.steps_timer, self.steps_per_tick, self.disk, self.disk_size, self.audio_play, self.wav, self.autorun, self.snapshot, self.last_dir
+        )
+    }
+
+    /// Write the settings file; a failure is returned as text but is never fatal.
+    pub fn save(&self) -> Result<(), String> {
+        let Some(path) = Settings::config_path() else { return Ok(()) };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        std::fs::write(&path, self.to_text()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+// ------------------------------------------------------------------ the dialog
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Field {
+    Ram,
+    Timer,
+    Steps,
+    Disk,
+    DiskSize,
+    Audio,
+    Wav,
+    Autorun,
+    Snapshot,
+}
+
+pub const FIELDS: [Field; 9] =
+    [Field::Ram, Field::Timer, Field::Steps, Field::Disk, Field::DiskSize, Field::Audio, Field::Wav, Field::Autorun, Field::Snapshot];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Text,
+    /// Text with a Browse button.
+    Path,
+    Bool,
+    /// Two choices, left and right.
+    Choice,
+}
+
+impl Field {
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Ram => "RAM size",
+            Field::Timer => "Timer runs on",
+            Field::Steps => "Instructions per tick",
+            Field::Disk => "Disk image",
+            Field::DiskSize => "New disk size",
+            Field::Audio => "Play sound",
+            Field::Wav => "Also write sound to",
+            Field::Autorun => "Run at once",
+            Field::Snapshot => "Snapshot file",
+        }
+    }
+
+    pub fn kind(self) -> Kind {
+        match self {
+            Field::Ram | Field::Steps | Field::DiskSize => Kind::Text,
+            Field::Disk | Field::Wav | Field::Snapshot => Kind::Path,
+            Field::Audio | Field::Autorun => Kind::Bool,
+            Field::Timer => Kind::Choice,
+        }
+    }
+
+    pub fn help(self) -> &'static str {
+        match self {
+            Field::Ram => "e.g. 16M, 64M, 1G. Changing it restarts the machine.",
+            Field::Timer => "Host clock follows real time; instruction count is repeatable. Restarts the machine.",
+            Field::Steps => "Only with the instruction count timer: how many instructions make one tick.",
+            Field::Disk => "A disk image to attach (empty for none). Takes effect at once, without a restart.",
+            Field::DiskSize => "The size of the image if the file above does not exist yet (e.g. 1M).",
+            Field::Audio => "Play the sound device through paplay, pw-cat, aplay or ffplay. Restarts the machine.",
+            Field::Wav => "Write the sound device's output to a 16-bit mono WAV file. Restarts the machine.",
+            Field::Autorun => "Start running as soon as a program is loaded, instead of paused at its first instruction.",
+            Field::Snapshot => "The file the Save and Load snapshot commands offer first.",
+        }
+    }
+
+    /// Is the field in use with the other values as they are?
+    pub fn enabled(self, s: &Settings) -> bool {
+        match self {
+            Field::Steps => s.steps_timer,
+            Field::DiskSize => !s.disk.trim().is_empty(),
+            _ => true,
+        }
+    }
+}
+
+pub struct SettingsDlg {
+    pub s: Settings,
+    pub sel: usize,
+    pub error: String,
+}
+
+impl SettingsDlg {
+    pub fn new(s: Settings) -> SettingsDlg {
+        SettingsDlg { s, sel: 0, error: String::new() }
+    }
+
+    pub fn field(&self) -> Field {
+        FIELDS[self.sel]
+    }
+
+    pub fn text_mut(&mut self, f: Field) -> Option<&mut String> {
+        Some(match f {
+            Field::Ram => &mut self.s.ram,
+            Field::Steps => &mut self.s.steps_per_tick,
+            Field::Disk => &mut self.s.disk,
+            Field::DiskSize => &mut self.s.disk_size,
+            Field::Wav => &mut self.s.wav,
+            Field::Snapshot => &mut self.s.snapshot,
+            _ => return None,
+        })
+    }
+
+    pub fn value(&self, f: Field) -> String {
+        match f {
+            Field::Ram => self.s.ram.clone(),
+            Field::Steps => self.s.steps_per_tick.clone(),
+            Field::Disk => self.s.disk.clone(),
+            Field::DiskSize => self.s.disk_size.clone(),
+            Field::Wav => self.s.wav.clone(),
+            Field::Snapshot => self.s.snapshot.clone(),
+            Field::Audio => if self.s.audio_play { "yes" } else { "no" }.into(),
+            Field::Autorun => if self.s.autorun { "yes" } else { "no" }.into(),
+            Field::Timer => if self.s.steps_timer { "instruction count" } else { "host clock" }.into(),
+        }
+    }
+
+    /// Flip a yes/no field or switch a choice.
+    pub fn toggle(&mut self, f: Field) {
+        match f {
+            Field::Audio => self.s.audio_play = !self.s.audio_play,
+            Field::Autorun => self.s.autorun = !self.s.autorun,
+            Field::Timer => self.s.steps_timer = !self.s.steps_timer,
+            _ => {}
+        }
+        self.error.clear();
+    }
+
+    pub fn move_sel(&mut self, delta: i32) {
+        let n = FIELDS.len() as i32;
+        self.sel = (self.sel as i32 + delta).rem_euclid(n) as usize;
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        let f = self.field();
+        if let Some(t) = self.text_mut(f) {
+            t.push(c);
+            self.error.clear();
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        let f = self.field();
+        if let Some(t) = self.text_mut(f) {
+            t.pop();
+            self.error.clear();
+        }
+    }
+
+    pub fn clear_field(&mut self) {
+        let f = self.field();
+        if let Some(t) = self.text_mut(f) {
+            t.clear();
+        }
+    }
+}

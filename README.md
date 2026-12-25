@@ -10,6 +10,8 @@ against QEMU instruction by instruction (see "Testing").
 
 ```
 cargo build --release
+./target/release/pebble                                   # the terminal interface: menus, mouse, debugger
+./target/release/pebble tui prog.elf --run                # the same, with a program loaded and running
 ./target/release/pebble run examples/riscv/hello.elf      # (build it first, see "Writing programs")
 ./target/release/pebble run prog.elf --trace              # every instruction and trap, to stderr
 echo hello | ./target/release/pebble run echo.elf         # the keyboard reads stdin
@@ -78,9 +80,50 @@ to 44.1 kHz mono) are driven by command blocks in RAM; DMA addresses are physica
 The keyboard reads stdin (or `--input FILE`). On a terminal it switches to cbreak mode on first use and
 restores it on exit; Ctrl-C arrives as a key, is caught by the reader, and exits with status 130.
 
+## The terminal interface
+
+`pebble` with no arguments, in a terminal, opens a full-screen interface. Everything works with the mouse
+or the keyboard.
+
+```
+ File  Edit  Machine  View  Help                                              Pebble 0.1.0
+┌ Console ──────────────────────────────┐┌ Registers ─────────────────────────┐
+│ hello from RISC-V                     ││pc   0x80000010 <main+0x10>         │
+│                                       ││mode M  steps 1234                  │
+├ Disassembly ──────────────────────────┤│zero 0000000000000000 a6  0000...   │
+│  80000008  0000bb37  lui s6, 0xb      │├ Memory @ 0x80000000 ───────────────┤
+│▶ 8000000c  08a28823  sb a0, 144(t0)   ││80000000  b7 02 00 11 13 05 80 06   │
+└───────────────────────────────────────┘└────────────────────────────────────┘
+ PAUSED  breakpoint at 0x8000000c <main+0xc>                      echo.bin  1234 steps
+```
+
+- **Menus** (click, or F10, or Alt-F/E/M/V/H). *File*: open a program, reload it, attach or detach a disk,
+  save and load a snapshot, settings, quit. *Edit*: copy or clear the console, go to an address, set and clear
+  breakpoints. *Machine*: run, pause, step, reset. *View*: the debugger, the console alone or the display alone,
+  and what the lower right pane shows (memory, the display, CSRs). *Help*: the keys.
+- **File picker** (for programs, disks and snapshots): folders first, click or type to select, double-click or
+  Enter to open, Tab completes a name, Backspace on an empty name goes up, a new name makes a new file where that
+  is allowed (a disk image is created at the size in the settings).
+- **Settings** (File > Settings): RAM size, whether the timer follows the host clock or counts instructions, the
+  disk image (with a Browse button), the size of a new disk, sound (play through the host, and/or write a WAV file),
+  whether a program starts running when loaded, and the snapshot file. They are checked before they are kept and are
+  saved in `~/.config/pebble/config` (or `$PEBBLE_CONFIG`). Changing a disk takes effect at once; the other settings
+  restart the machine.
+- **The panes**: the *console* is the guest's keyboard and screen (the wheel scrolls back, the terminal's paste
+  types into the guest); *registers* (changed ones are highlighted); *disassembly*, which follows the program counter
+  until you scroll (click an address to set a breakpoint, `.` follows again); and *memory*, *display* or *CSRs*.
+  Click a pane or press F2 to move the keyboard to it. With the console focused every key goes to the program, so
+  only function keys, Alt-keys and Ctrl-Q are the interface's: F3 open, F4 attach disk, F5 run, F6 pause, F7 step,
+  F8 step 10, F9 reset, F1 keys. With the disassembly or memory focused: `s` `S` `c` `p` `b` `g` `.` `f` and the arrows.
+- The machine runs on its own thread, so a program that spins or sleeps in `wfi` never freezes the interface.
+  The code is in `src/tui/` (`app` state and input, `ui` drawing, `machine` the worker, `picker`, `settings`).
+
 ## Command line
 
 ```
+pebble                          the terminal interface (when stdin and stdout are terminals)
+pebble tui [PROG] [options]     the same with a program loaded; --ram, --disk, --disk-size, --steps-timer,
+                                --audio, --wav, --restore, and --run to start it at once
 pebble run PROG [options]       PROG is an ELF executable or a flat binary loaded at 0x80000000
 pebble disasm PROG [--base A]   disassemble a flat binary
 pebble fs ...                   the file system on a disk image (below)
@@ -148,7 +191,7 @@ pebble fs check demo.img [--fix]                          # exit 1 if anything i
 
 ## Testing
 
-`cargo test` runs everything, and needs nothing but Rust. Tests that compare with **QEMU**
+`cargo test` runs everything, and needs nothing but Rust (the one dependency is `ratatui`, for the terminal interface; the emulator itself uses only the standard library). Tests that compare with **QEMU**
 (`qemu-system-riscv64`, if installed; they skip otherwise):
 
 - `tests/rv_diff.rs`: random programs (ALU, M, atomics, loads and stores including misaligned ones,
@@ -167,6 +210,11 @@ pebble fs check demo.img [--fix]                          # exit 1 if anything i
   its `mtimecmp` resets to "never". (Four `cexh` encodings jump into QEMU's PCI window, where a fetch
   reads all ones: an illegal instruction there, an access fault here.)
 
+`tests/tui.rs` drives the terminal interface the way a terminal does (keys, clicks, the wheel, paste) and
+draws it into a test buffer: the menus, the file picker, the settings, breakpoints, snapshots, disks, every pane
+at ten terminal sizes, random keys and clicks, and (where util-linux's `script` exists) the real program on a
+pseudo-terminal, checking that it takes the screen and the mouse and gives them back.
+
 The rest: `tests/rv_basic.rs` (instruction edge cases, the disassembler, the CLI), `tests/devices.rs`
 (console, keyboard, disk, sound, timer, PIT/PLIC interrupts, snapshots, ELF loading), `tests/audio.rs`
 (the synthesizer), `tests/vcfs2.rs` and `tests/vcfs2_cli.rs` (the file system).
@@ -174,7 +222,7 @@ The rest: `tests/rv_basic.rs` (instruction edge cases, the disassembler, the CLI
 ## What is not here yet
 
 The project used to be a different machine with its own instruction set. That machine, its assembler,
-debugger and TUI, a monitor, a compiling Forth and a guest file-system library, all written in its
+debugger and TUI (the new terminal interface above replaces its debugger), a monitor, a compiling Forth and a guest file-system library, all written in its
 assembly, are kept in [legacy/](legacy/) (with their old README and tests) and are **not built**. The
 devices kept their registers so that these can be ported. Next steps, roughly in order:
 

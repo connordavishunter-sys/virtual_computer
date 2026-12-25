@@ -7,13 +7,21 @@ const USAGE: &str = "\
 pebble - a simple 64-bit virtual computer (RISC-V RV64IMAC, Sv39)
 
 USAGE:
-  pebble run <prog.bin|prog.elf> [options]
+  pebble                                   open the terminal interface (menus, mouse, debugger)
+  pebble tui [prog.bin|prog.elf] [options] the same, with a program loaded
+  pebble run <prog.bin|prog.elf> [options] run a program in this terminal, no interface
   pebble disasm <prog.bin> [--base ADDR]   (default base 0x80000000)
   pebble fs <command> <image> ...   files and directories on a disk image (see FS below)
 
 The program is a flat binary (loaded at 0x80000000, the start of RAM, where execution begins) or
 an ELF executable (loaded where its segments say, started at its entry point). The machine starts
 in machine mode with sp at the top of RAM. Memory map, CPU and devices: README.md.
+
+TERMINAL INTERFACE: pebble with no arguments opens it (when run in a terminal). File > Open program
+loads a program, File > Attach disk picks a disk image, File > Settings configures the machine; every
+menu and dialog works with the mouse or the keyboard (F10 opens the menus, F1 lists the keys). Settings
+are kept in ~/.config/pebble/config (or $PEBBLE_CONFIG). `tui` accepts --ram, --disk, --disk-size,
+--steps-timer, --audio, --wav and --restore, and starts the program paused unless --run is given.
 
 RUN OPTIONS:
   --ram SIZE         RAM size, e.g. 64K, 16M, 1G (default 16M)
@@ -73,6 +81,8 @@ fn main() {
 fn real_main() -> Result<i32, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        None if pebble::term::stdin_is_tty() && io::IsTerminal::is_terminal(&io::stdout()) => cmd_tui(&[]),
+        Some("tui") => cmd_tui(&args[1..]),
         Some("run") => cmd_run(&args[1..]),
         Some("fs") => cmd_fs(&args[1..]),
         Some("disasm") => cmd_disasm(&args[1..]),
@@ -84,37 +94,7 @@ fn real_main() -> Result<i32, String> {
     }
 }
 
-/// Parse a number: decimal, or hex with a 0x prefix.
-fn parse_int(s: &str) -> Result<u64, String> {
-    let t = s.trim().replace('_', "");
-    let r = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        Some(h) => u64::from_str_radix(h, 16),
-        None => t.parse::<u64>(),
-    };
-    r.map_err(|_| format!("invalid number '{s}'"))
-}
-
-/// Parse a size like `64K`, `16M`, `1G` or a plain byte count.
-fn parse_bytes(s: &str) -> Result<u64, String> {
-    let lower = s.trim().to_ascii_lowercase();
-    let t = lower.strip_suffix("ib").or_else(|| lower.strip_suffix('b')).unwrap_or(&lower);
-    let (digits, mult) = match t.chars().last() {
-        Some('k') => (&t[..t.len() - 1], 1u64 << 10),
-        Some('m') => (&t[..t.len() - 1], 1u64 << 20),
-        Some('g') => (&t[..t.len() - 1], 1u64 << 30),
-        _ => (t, 1),
-    };
-    let n: u64 = digits.trim().parse().map_err(|_| format!("invalid size '{s}'"))?;
-    n.checked_mul(mult).ok_or_else(|| format!("size '{s}' is too large"))
-}
-
-fn parse_size(s: &str) -> Result<usize, String> {
-    let total = parse_bytes(s)?;
-    if total < 4096 {
-        return Err("RAM must be at least 4096 bytes".to_string());
-    }
-    usize::try_from(total).map_err(|_| format!("size '{s}' is too large"))
-}
+use pebble::util::{parse_bytes, parse_int, parse_ram as parse_size};
 
 // ---------------------------------------------------------------- disasm
 
@@ -396,6 +376,56 @@ fn cmd_fs(args: &[String]) -> Result<i32, String> {
 }
 
 // ---------------------------------------------------------------- tui
+
+fn cmd_tui(args: &[String]) -> Result<i32, String> {
+    use pebble::tui::{settings::Settings, Launch};
+    if !pebble::term::stdin_is_tty() || !io::IsTerminal::is_terminal(&io::stdout()) {
+        return Err("the terminal interface needs a terminal (use `pebble run` for scripts)".to_string());
+    }
+    let mut settings = Settings::load();
+    let (mut program, mut restore) = (None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--ram" => {
+                let v = it.next().ok_or("--ram needs a size")?;
+                parse_size(v)?;
+                settings.ram = v.clone();
+            }
+            "--disk" => settings.disk = it.next().ok_or("--disk needs a file")?.clone(),
+            "--disk-size" => {
+                let v = it.next().ok_or("--disk-size needs a size")?;
+                parse_bytes(v)?;
+                settings.disk_size = v.clone();
+            }
+            "--steps-timer" => {
+                let v = it.next().ok_or("--steps-timer needs a number")?;
+                match v.parse::<u64>() {
+                    Ok(n) if n > 0 => {
+                        settings.steps_timer = true;
+                        settings.steps_per_tick = n.to_string();
+                    }
+                    _ => return Err(format!("invalid instruction count '{v}'")),
+                }
+            }
+            "--audio" => settings.audio_play = true,
+            "--wav" => settings.wav = it.next().ok_or("--wav needs a file")?.clone(),
+            "--run" => settings.autorun = true,
+            "--restore" => restore = Some(it.next().ok_or("--restore needs a file")?.clone()),
+            s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
+            _ => {
+                if program.is_some() {
+                    return Err("only one program file may be given".to_string());
+                }
+                program = Some(a.clone());
+            }
+        }
+    }
+    if restore.is_some() && program.is_none() {
+        return Err("--restore needs a program file".to_string());
+    }
+    pebble::tui::run(Launch { settings, program, restore })
+}
 
 
 // ---------------------------------------------------------------- run

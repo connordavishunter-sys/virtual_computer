@@ -1,0 +1,1288 @@
+//! The interface's state and how keys, the mouse and menus change it. Drawing is in `ui`.
+
+use super::console::Console;
+use super::machine::{lock, Backend, Cmd, DiskSpec, MachineConfig, Program, RunState, Snapshot, Symbols, ViewReq};
+use super::picker::{Outcome, Picker, Purpose};
+use super::settings::{Field, Kind, Settings, SettingsDlg, FIELDS};
+use crate::disasm::reg_name;
+use crate::platform::RAM_BASE;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+// ------------------------------------------------------------------ vocabulary
+
+/// Which pane the keyboard belongs to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    /// Keys go to the guest.
+    Console,
+    Disasm,
+    Memory,
+}
+
+/// What the main area shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layout {
+    /// The console, registers, disassembly and a lower pane.
+    Debugger,
+    Console,
+    Screen,
+}
+
+/// What the lower right pane of the debugger shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lower {
+    Memory,
+    Screen,
+    Csrs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    OpenProgram,
+    ReloadProgram,
+    AttachDisk,
+    DetachDisk,
+    SaveSnapshot,
+    LoadSnapshot,
+    Settings,
+    Quit,
+    CopyConsole,
+    ClearConsole,
+    GotoAddress,
+    ToggleBreakpoint,
+    AddBreakpoint,
+    ClearBreakpoints,
+    Run,
+    Pause,
+    Step,
+    Step10,
+    Reset,
+    LayoutDebugger,
+    LayoutConsole,
+    LayoutScreen,
+    LowerMemory,
+    LowerScreen,
+    LowerCsrs,
+    FollowPc,
+    Keys,
+    About,
+}
+
+pub struct Item {
+    pub label: &'static str,
+    pub key: &'static str,
+    /// `None` is a separator.
+    pub action: Option<Action>,
+}
+
+pub struct MenuDef {
+    pub title: &'static str,
+    /// The letter that opens it with Alt.
+    pub hot: char,
+    pub items: &'static [Item],
+}
+
+const fn item(label: &'static str, key: &'static str, action: Action) -> Item {
+    Item { label, key, action: Some(action) }
+}
+const SEP: Item = Item { label: "", key: "", action: None };
+
+pub const MENUS: [MenuDef; 5] = [
+    MenuDef {
+        title: "File",
+        hot: 'f',
+        items: &[
+            item("Open program...", "F3", Action::OpenProgram),
+            item("Reload program file", "", Action::ReloadProgram),
+            SEP,
+            item("Attach disk...", "F4", Action::AttachDisk),
+            item("Detach disk", "", Action::DetachDisk),
+            SEP,
+            item("Save snapshot...", "", Action::SaveSnapshot),
+            item("Load snapshot...", "", Action::LoadSnapshot),
+            SEP,
+            item("Settings...", "", Action::Settings),
+            SEP,
+            item("Quit", "Ctrl-Q", Action::Quit),
+        ],
+    },
+    MenuDef {
+        title: "Edit",
+        hot: 'e',
+        items: &[
+            item("Copy console text", "", Action::CopyConsole),
+            item("Clear console", "", Action::ClearConsole),
+            SEP,
+            item("Go to address...", "g", Action::GotoAddress),
+            SEP,
+            item("Toggle breakpoint at PC", "b", Action::ToggleBreakpoint),
+            item("Add breakpoint...", "", Action::AddBreakpoint),
+            item("Clear all breakpoints", "", Action::ClearBreakpoints),
+        ],
+    },
+    MenuDef {
+        title: "Machine",
+        hot: 'm',
+        items: &[
+            item("Run / continue", "F5", Action::Run),
+            item("Pause", "F6", Action::Pause),
+            item("Step", "F7", Action::Step),
+            item("Step 10", "F8", Action::Step10),
+            SEP,
+            item("Reset", "F9", Action::Reset),
+        ],
+    },
+    MenuDef {
+        title: "View",
+        hot: 'v',
+        items: &[
+            item("Debugger", "", Action::LayoutDebugger),
+            item("Console only", "", Action::LayoutConsole),
+            item("Display only", "", Action::LayoutScreen),
+            SEP,
+            item("Memory pane", "", Action::LowerMemory),
+            item("Display pane", "", Action::LowerScreen),
+            item("CSR pane", "", Action::LowerCsrs),
+            SEP,
+            item("Follow PC", ".", Action::FollowPc),
+        ],
+    },
+    MenuDef {
+        title: "Help",
+        hot: 'h',
+        items: &[item("Keys", "F1", Action::Keys), item("About Pebble", "", Action::About)],
+    },
+];
+
+/// An open menu: which one, and which item is lit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuState {
+    pub menu: usize,
+    pub item: usize,
+}
+
+/// Something that can be clicked, recorded while drawing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    MenuTitle(usize),
+    MenuItem(usize, usize),
+    Pane(Focus),
+    Regs,
+    LowerPane,
+    /// The address column of a disassembly row: click to toggle a breakpoint.
+    DisGutter(u64),
+    OpenProgramButton,
+    PickRow(usize),
+    PickUp,
+    PickOk,
+    PickCancel,
+    PickHidden,
+    SetField(usize),
+    SetBrowse(usize),
+    SetOk,
+    SetCancel,
+    PromptOk,
+    PromptCancel,
+    MsgOk,
+    /// Inside a dialog, swallowing clicks that miss every control.
+    Dialog,
+    /// Outside a dialog.
+    Backdrop,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PromptKind {
+    Goto,
+    AddBreakpoint,
+}
+
+pub struct Prompt {
+    pub title: String,
+    pub label: String,
+    pub text: String,
+    pub kind: PromptKind,
+    pub error: String,
+}
+
+pub struct Message {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+pub enum Modal {
+    None,
+    /// A file picker, and the settings dialog to go back to when it is done (if it came from one).
+    Picker(Picker, Option<Box<SettingsDlg>>),
+    Settings(SettingsDlg),
+    Prompt(Prompt),
+    Message(Message),
+}
+
+/// How to start.
+#[derive(Default)]
+pub struct Launch {
+    pub settings: Settings,
+    /// A program to load at once.
+    pub program: Option<String>,
+    /// A snapshot file to start from (with `program`).
+    pub restore: Option<String>,
+}
+
+// ------------------------------------------------------------------ the app
+
+pub struct App {
+    /// What is configured (and saved).
+    pub settings: Settings,
+    /// What the machine is running with.
+    pub active: Settings,
+    pub program: Option<Program>,
+    pub program_path: Option<PathBuf>,
+    pub backend: Option<Backend>,
+    pub symbols: Arc<Symbols>,
+    pub snap: Option<Snapshot>,
+    pub prev_regs: [u64; 32],
+    pub console: Console,
+    /// Rows scrolled back from the newest console output.
+    pub console_scroll: usize,
+    pub focus: Focus,
+    pub layout: Layout,
+    pub lower: Lower,
+    pub mem_addr: u64,
+    pub mem_rows: usize,
+    pub mem_bpr: usize,
+    /// The disassembly's first address when it is not following the program counter.
+    pub dis_anchor: Option<u64>,
+    pub dis_shift: i32,
+    pub dis_rows: usize,
+    pub reg_scroll: usize,
+    pub sent_view: Option<ViewReq>,
+    pub menu: Option<MenuState>,
+    pub modal: Modal,
+    pub msg: String,
+    pub quit: bool,
+    pub exit_code: i32,
+    pub hits: Vec<(Rect, Hit)>,
+    pub last_click: Option<(Instant, u16, u16)>,
+    /// Text to put on the host's clipboard (the event loop writes it as an OSC 52 sequence).
+    pub clipboard: Option<String>,
+    pub mips: f64,
+    ips_mark: (Instant, u64),
+    fb_seen: bool,
+}
+
+/// The bytes a key press sends to the guest keyboard.
+pub fn key_bytes(k: &KeyEvent) -> Vec<u8> {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Char(c) if ctrl && c.is_ascii_alphabetic() => vec![(c.to_ascii_uppercase() as u8) & 0x1f],
+        KeyCode::Char(c) => c.to_string().into_bytes(),
+        KeyCode::Enter => vec![b'\n'],
+        KeyCode::Tab => vec![b'\t'],
+        KeyCode::Backspace => vec![0x7f],
+        KeyCode::Esc => vec![0x1b],
+        KeyCode::Up => b"\x1b[A".to_vec(),
+        KeyCode::Down => b"\x1b[B".to_vec(),
+        KeyCode::Right => b"\x1b[C".to_vec(),
+        KeyCode::Left => b"\x1b[D".to_vec(),
+        KeyCode::Home => b"\x1b[H".to_vec(),
+        KeyCode::End => b"\x1b[F".to_vec(),
+        KeyCode::Delete => b"\x1b[3~".to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// Does the program fit in `ram` bytes of memory?
+pub fn check_fits(p: &Program, ram: usize) -> Result<(), String> {
+    let end = RAM_BASE + ram as u64;
+    let bad = |what: String| Err(format!("{}: {what} do not fit in RAM ({RAM_BASE:#x}..{end:#x})", p.name));
+    if crate::elf::is_elf(&p.bytes) {
+        let elf = crate::elf::parse(&p.bytes).map_err(|e| format!("{}: {e}", p.name))?;
+        for s in &elf.segments {
+            if s.paddr < RAM_BASE || s.paddr.saturating_add(s.memsz as u64) > end {
+                return bad(format!("{} bytes at {:#x}", s.memsz, s.paddr));
+            }
+        }
+        Ok(())
+    } else if p.bytes.len() > ram {
+        bad(format!("{} bytes", p.bytes.len()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Standard base64 (for the clipboard escape sequence).
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+
+impl App {
+    pub fn new(launch: Launch) -> Result<App, String> {
+        let mut app = App {
+            active: launch.settings.clone(),
+            settings: launch.settings,
+            program: None,
+            program_path: None,
+            backend: None,
+            symbols: Arc::new(Symbols::default()),
+            snap: None,
+            prev_regs: [0; 32],
+            console: Console::new(),
+            console_scroll: 0,
+            focus: Focus::Console,
+            layout: Layout::Debugger,
+            lower: Lower::Memory,
+            mem_addr: RAM_BASE,
+            mem_rows: 8,
+            mem_bpr: 16,
+            dis_anchor: None,
+            dis_shift: 0,
+            dis_rows: 16,
+            reg_scroll: 0,
+            sent_view: None,
+            menu: None,
+            modal: Modal::None,
+            msg: String::new(),
+            quit: false,
+            exit_code: 0,
+            hits: Vec::new(),
+            last_click: None,
+            clipboard: None,
+            mips: 0.0,
+            ips_mark: (Instant::now(), 0),
+            fb_seen: false,
+        };
+        if let Some(path) = &launch.program {
+            let restore = match &launch.restore {
+                Some(r) => Some(std::fs::read(r).map_err(|e| format!("{r}: {e}"))?),
+                None => None,
+            };
+            app.load_program(Path::new(path), restore)?;
+        }
+        Ok(app)
+    }
+
+    // ---- the machine
+
+    fn config(&self, restore: Option<Vec<u8>>) -> Result<MachineConfig, String> {
+        let program = self.program.clone().ok_or("no program is loaded")?;
+        self.active.machine(program, restore)
+    }
+
+    /// Build the machine again from the loaded program and the active settings.
+    pub fn restart(&mut self, restore: Option<Vec<u8>>) -> Result<(), String> {
+        let cfg = self.config(restore)?;
+        // find out that it cannot work before the machine that does is taken apart
+        check_fits(&cfg.program, cfg.ram)?;
+        // the old machine goes first: it may hold the disk image and the sound file
+        self.backend = None;
+        let b = Backend::spawn(cfg)?;
+        self.symbols = b.symbols.clone();
+        self.snap = Some(lock(&b.snap).clone());
+        self.prev_regs = self.snap.as_ref().map_or([0; 32], |s| s.regs);
+        self.backend = Some(b);
+        self.console.clear();
+        self.console_scroll = 0;
+        self.sent_view = None;
+        self.dis_anchor = None;
+        self.dis_shift = 0;
+        self.fb_seen = false;
+        self.mem_addr = RAM_BASE;
+        self.ips_mark = (Instant::now(), 0);
+        Ok(())
+    }
+
+    /// Read a program file and start it.
+    pub fn load_program(&mut self, path: &Path, restore: Option<Vec<u8>>) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let previous = (self.program.take(), self.program_path.take());
+        self.program = Some(Program { name: name.clone(), bytes });
+        self.program_path = Some(path.to_path_buf());
+        if let Err(e) = self.restart(restore) {
+            // keep what was running
+            (self.program, self.program_path) = previous;
+            return Err(e);
+        }
+        self.focus = Focus::Console;
+        self.msg = format!("loaded {name}");
+        Ok(())
+    }
+
+    fn send(&self, c: Cmd) {
+        if let Some(b) = &self.backend {
+            b.send(c);
+        }
+    }
+
+    pub fn state(&self) -> Option<&RunState> {
+        self.snap.as_ref().map(|s| &s.state)
+    }
+
+    /// Pull in console output and the latest machine state, and tell the machine what to show.
+    pub fn refresh(&mut self) {
+        let Some(b) = &self.backend else { return };
+        let bytes = std::mem::take(&mut *lock(&b.out));
+        if !bytes.is_empty() {
+            self.console.feed(&bytes);
+        }
+        let new = lock(&b.snap).clone();
+        if let Some(old) = &self.snap {
+            if new.epoch != old.epoch {
+                self.console.clear(); // the machine was reset
+                self.console_scroll = 0;
+                let bytes = std::mem::take(&mut *lock(&b.out));
+                self.console.feed(&bytes);
+            }
+            if new.state != old.state {
+                self.msg.clear(); // what the machine says now (why it stopped) replaces old news
+            }
+            if new.note_seq != old.note_seq {
+                self.msg = new.note.clone();
+            }
+            if new.state == RunState::Running {
+                self.prev_regs = new.regs;
+            } else if new.steps != old.steps {
+                self.prev_regs = old.regs;
+            }
+        }
+        if new.fb.is_some() && !self.fb_seen {
+            // the guest just turned its display on: show it
+            self.fb_seen = true;
+            if self.layout == Layout::Debugger && self.lower == Lower::Memory {
+                self.lower = Lower::Screen;
+            }
+        }
+        // a pending scroll of the listing has been answered
+        if self.dis_shift != 0 && new.view.dis_addr == self.dis_anchor && new.view.dis_shift == self.dis_shift {
+            self.dis_anchor = Some(new.dis_start);
+            self.dis_shift = 0;
+        }
+        // speed
+        let now = Instant::now();
+        let dt = now.duration_since(self.ips_mark.0).as_secs_f64();
+        if dt >= 0.5 {
+            let ds = new.steps.saturating_sub(self.ips_mark.1) as f64;
+            self.mips = if new.state == RunState::Running { ds / dt / 1e6 } else { 0.0 };
+            self.ips_mark = (now, new.steps);
+        }
+        self.exit_code = if let RunState::Halted(c) = new.state { c } else { 0 };
+        self.snap = Some(new);
+        let want = ViewReq {
+            mem_addr: self.mem_addr,
+            mem_len: self.mem_rows.max(1) * self.mem_bpr,
+            dis_addr: self.dis_anchor,
+            dis_shift: self.dis_shift,
+            dis_rows: self.dis_rows.max(1),
+            dis_before: self.dis_rows / 4,
+        };
+        if self.sent_view != Some(want) {
+            self.sent_view = Some(want);
+            self.send(Cmd::View(want));
+        }
+    }
+
+    // ---- actions
+
+    /// Can `a` be done now?
+    pub fn enabled(&self, a: Action) -> bool {
+        let has = self.backend.is_some();
+        let state = self.state();
+        match a {
+            Action::OpenProgram | Action::AttachDisk | Action::Settings | Action::Quit | Action::Keys | Action::About => true,
+            Action::LayoutDebugger | Action::LayoutConsole | Action::LayoutScreen => true,
+            Action::LowerMemory | Action::LowerScreen | Action::LowerCsrs => true,
+            Action::ReloadProgram => self.program_path.is_some(),
+            Action::DetachDisk => !self.active.disk.trim().is_empty(),
+            Action::SaveSnapshot | Action::LoadSnapshot | Action::GotoAddress | Action::AddBreakpoint | Action::FollowPc => has,
+            Action::ToggleBreakpoint | Action::ClearBreakpoints => has,
+            Action::CopyConsole | Action::ClearConsole => true,
+            Action::Run => matches!(state, Some(RunState::Paused)),
+            Action::Pause => matches!(state, Some(RunState::Running)),
+            Action::Step | Action::Step10 => matches!(state, Some(RunState::Paused)),
+            Action::Reset => has,
+        }
+    }
+
+    /// Is the menu item the current choice (a check mark in the menu)?
+    pub fn checked(&self, a: Action) -> bool {
+        match a {
+            Action::LayoutDebugger => self.layout == Layout::Debugger,
+            Action::LayoutConsole => self.layout == Layout::Console,
+            Action::LayoutScreen => self.layout == Layout::Screen,
+            Action::LowerMemory => self.lower == Lower::Memory,
+            Action::LowerScreen => self.lower == Lower::Screen,
+            Action::LowerCsrs => self.lower == Lower::Csrs,
+            Action::FollowPc => self.dis_anchor.is_none(),
+            _ => false,
+        }
+    }
+
+    fn start_dir(&self) -> PathBuf {
+        let d = self.settings.last_dir.trim();
+        if !d.is_empty() && Path::new(d).is_dir() {
+            PathBuf::from(d)
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+        }
+    }
+
+    fn open_picker(&mut self, title: &str, purpose: Purpose, name: &str, ret: Option<Box<SettingsDlg>>) {
+        let start = match (purpose, name) {
+            // a path that exists says where to start
+            (_, n) if !n.is_empty() && Path::new(n).parent().is_some_and(|p| p.is_dir()) && Path::new(n).is_absolute() => {
+                Path::new(n).parent().unwrap().to_path_buf()
+            }
+            _ => self.start_dir(),
+        };
+        let shown = Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.modal = Modal::Picker(Picker::new(title, purpose, &start, if purpose == Purpose::Program { "" } else { &shown }), ret);
+    }
+
+    pub fn do_action(&mut self, a: Action) {
+        self.menu = None;
+        if !self.enabled(a) {
+            return;
+        }
+        match a {
+            Action::OpenProgram => self.open_picker("Open program (flat binary or ELF)", Purpose::Program, "", None),
+            Action::ReloadProgram => {
+                if let Some(p) = self.program_path.clone() {
+                    self.msg = match self.load_program(&p, None) {
+                        Ok(()) => "program reloaded".to_string(),
+                        Err(e) => e,
+                    };
+                }
+            }
+            Action::AttachDisk => {
+                let cur = self.settings.disk.clone();
+                self.open_picker("Attach disk image (a new name makes one)", Purpose::Disk, &cur, None)
+            }
+            Action::DetachDisk => {
+                self.settings.disk.clear();
+                self.active.disk.clear();
+                self.send(Cmd::Disk(None));
+                let _ = self.settings.save();
+            }
+            Action::SaveSnapshot => {
+                let cur = self.settings.snapshot.clone();
+                self.open_picker("Save snapshot", Purpose::SaveSnapshot, &cur, None)
+            }
+            Action::LoadSnapshot => {
+                let cur = self.settings.snapshot.clone();
+                self.open_picker("Load snapshot", Purpose::LoadSnapshot, &cur, None)
+            }
+            Action::Settings => self.modal = Modal::Settings(SettingsDlg::new(self.settings.clone())),
+            Action::Quit => self.quit = true,
+            Action::CopyConsole => {
+                let t = self.console.text();
+                self.msg = if t.is_empty() { "the console is empty".into() } else { format!("copied {} characters (if your terminal allows it)", t.chars().count()) };
+                if !t.is_empty() {
+                    self.clipboard = Some(t);
+                }
+            }
+            Action::ClearConsole => {
+                self.console.clear();
+                self.console_scroll = 0;
+            }
+            Action::GotoAddress => {
+                let what = if self.focus == Focus::Disasm { "the disassembly" } else { "memory" };
+                self.modal = Modal::Prompt(Prompt {
+                    title: "Go to address".into(),
+                    label: format!("Show {what} at (number, label, register or pc, e.g. 0x80001000, main+8, sp):"),
+                    text: String::new(),
+                    kind: PromptKind::Goto,
+                    error: String::new(),
+                });
+            }
+            Action::ToggleBreakpoint => {
+                if let Some(s) = &self.snap {
+                    let (pc, on) = (s.pc, !s.breakpoints.contains(&s.pc));
+                    self.send(Cmd::Break(pc, on));
+                }
+            }
+            Action::AddBreakpoint => {
+                self.modal = Modal::Prompt(Prompt {
+                    title: "Add breakpoint".into(),
+                    label: "Stop when the program counter reaches (number or label):".into(),
+                    text: String::new(),
+                    kind: PromptKind::AddBreakpoint,
+                    error: String::new(),
+                });
+            }
+            Action::ClearBreakpoints => self.send(Cmd::ClearBreaks),
+            Action::Run => self.send(Cmd::Run),
+            Action::Pause => self.send(Cmd::Pause),
+            Action::Step => self.send(Cmd::Step(1)),
+            Action::Step10 => self.send(Cmd::Step(10)),
+            Action::Reset => self.send(Cmd::Reset),
+            Action::LayoutDebugger => self.layout = Layout::Debugger,
+            Action::LayoutConsole => {
+                self.layout = Layout::Console;
+                self.focus = Focus::Console;
+            }
+            Action::LayoutScreen => self.layout = Layout::Screen,
+            Action::LowerMemory => self.set_lower(Lower::Memory),
+            Action::LowerScreen => self.set_lower(Lower::Screen),
+            Action::LowerCsrs => self.set_lower(Lower::Csrs),
+            Action::FollowPc => {
+                self.dis_anchor = None;
+                self.dis_shift = 0;
+            }
+            Action::Keys => self.modal = Modal::Message(help_message()),
+            Action::About => self.modal = Modal::Message(about_message()),
+        }
+    }
+
+    fn set_lower(&mut self, l: Lower) {
+        self.lower = l;
+        self.layout = Layout::Debugger;
+    }
+
+    /// Evaluate `0x1000`, `main`, `sp`, `pc`, `main+8` or `a0-4`.
+    pub fn eval_address(&self, text: &str) -> Result<u64, String> {
+        let t = text.trim();
+        if t.is_empty() {
+            return Err("type an address".into());
+        }
+        let (base, off) = match t.char_indices().skip(1).find(|(_, c)| *c == '+' || *c == '-') {
+            Some((i, c)) => (t[..i].trim(), Some((c, t[i + 1..].trim()))),
+            None => (t, None),
+        };
+        let value = |s: &str| -> Result<u64, String> {
+            if s == "pc" {
+                return self.snap.as_ref().map(|x| x.pc).ok_or_else(|| "no machine".to_string());
+            }
+            if let Some(a) = self.symbols.lookup(s) {
+                return Ok(a);
+            }
+            if let Some(snap) = &self.snap {
+                if let Some(i) = (0..32).find(|&i| reg_name(i) == s || format!("x{i}") == s || (s == "fp" && i == 8)) {
+                    return Ok(snap.regs[i]);
+                }
+            }
+            crate::util::parse_int(s).map_err(|_| format!("'{s}' is not a number, label or register"))
+        };
+        let mut v = value(base)?;
+        if let Some((op, rest)) = off {
+            let n = crate::util::parse_int(rest)?;
+            v = if op == '+' { v.wrapping_add(n) } else { v.wrapping_sub(n) };
+        }
+        Ok(v)
+    }
+
+    fn submit_prompt(&mut self, p: Prompt) {
+        match self.eval_address(&p.text) {
+            Err(e) => self.modal = Modal::Prompt(Prompt { error: e, ..p }),
+            Ok(a) => {
+                match p.kind {
+                    PromptKind::Goto => {
+                        if self.focus == Focus::Disasm {
+                            self.dis_anchor = Some(a);
+                            self.dis_shift = 0;
+                        } else {
+                            let ram = self.snap.as_ref().map_or(0, |s| s.ram);
+                            if a < RAM_BASE || a >= RAM_BASE + ram {
+                                self.modal = Modal::Prompt(Prompt { error: format!("{a:#x} is not in RAM ({RAM_BASE:#x}..{:#x})", RAM_BASE + ram), ..p });
+                                return;
+                            }
+                            self.mem_addr = a & !(self.mem_bpr as u64 - 1);
+                            self.focus = Focus::Memory;
+                            if self.layout == Layout::Debugger && self.lower != Lower::Memory {
+                                self.lower = Lower::Memory;
+                            }
+                        }
+                    }
+                    PromptKind::AddBreakpoint => {
+                        self.send(Cmd::Break(a, true));
+                        self.msg = format!("breakpoint at {}", self.symbols.describe(a));
+                    }
+                }
+                self.modal = Modal::None;
+            }
+        }
+    }
+
+    // ---- files
+
+    /// A file was chosen in the picker.
+    fn picked(&mut self, purpose: Purpose, path: PathBuf, ret: Option<Box<SettingsDlg>>) {
+        if let Some(dir) = path.parent().filter(|d| d.is_dir()) {
+            self.settings.last_dir = dir.to_string_lossy().into_owned();
+        }
+        let text = path.to_string_lossy().into_owned();
+        if let Some(mut dlg) = ret {
+            match purpose {
+                Purpose::SettingsDisk => dlg.s.disk = text,
+                Purpose::SettingsWav => dlg.s.wav = text,
+                _ => dlg.s.snapshot = text,
+            }
+            self.modal = Modal::Settings(*dlg);
+            return;
+        }
+        self.modal = Modal::None;
+        match purpose {
+            Purpose::Program => {
+                self.msg = match self.load_program(&path, None) {
+                    Ok(()) => self.msg.clone(),
+                    Err(e) => e,
+                };
+            }
+            Purpose::Disk | Purpose::SettingsDisk => {
+                let mut s = self.settings.clone();
+                s.disk = text;
+                match s.disk_spec() {
+                    Err(e) => self.msg = e,
+                    Ok(spec) => {
+                        self.settings = s;
+                        self.active.disk = self.settings.disk.clone();
+                        self.active.disk_size = self.settings.disk_size.clone();
+                        self.send(Cmd::Disk(spec));
+                        let _ = self.settings.save();
+                    }
+                }
+            }
+            Purpose::SaveSnapshot => {
+                self.settings.snapshot = text.clone();
+                self.send(Cmd::Save(text));
+            }
+            Purpose::LoadSnapshot => {
+                self.settings.snapshot = text.clone();
+                self.send(Cmd::Load(text));
+            }
+            Purpose::SettingsWav | Purpose::SettingsSnapshot => {}
+        }
+    }
+
+    /// The settings dialog's OK.
+    fn apply_settings(&mut self, dlg: SettingsDlg) {
+        if let Err(e) = dlg.s.validate() {
+            self.modal = Modal::Settings(SettingsDlg { error: e, ..dlg });
+            return;
+        }
+        let new = dlg.s;
+        let restart = new.needs_restart(&self.active);
+        let disk_changed = new.disk != self.active.disk;
+        self.settings = new.clone();
+        let saved = self.settings.save();
+        self.modal = Modal::None;
+        if self.backend.is_none() {
+            self.active = new;
+            self.msg = "settings saved".into();
+        } else if restart {
+            self.active = new;
+            self.msg = match self.restart(None) {
+                Ok(()) => "settings applied; the machine was restarted".into(),
+                Err(e) => e,
+            };
+        } else {
+            self.active = new;
+            if disk_changed {
+                match self.settings.disk_spec() {
+                    Ok(spec) => self.send(Cmd::Disk(spec)),
+                    Err(e) => self.msg = e,
+                }
+            }
+            self.msg = "settings applied".into();
+        }
+        if let Err(e) = saved {
+            self.msg = format!("{}; could not save them: {e}", self.msg);
+        }
+    }
+
+    // ---- keys
+
+    pub fn on_key(&mut self, k: KeyEvent) {
+        if k.kind == KeyEventKind::Release {
+            return;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && k.code == KeyCode::Char('q') {
+            self.quit = true;
+            return;
+        }
+        if !matches!(self.modal, Modal::None) {
+            return self.modal_key(k);
+        }
+        if self.menu.is_some() {
+            return self.menu_key(k);
+        }
+        self.msg.clear();
+        // these work from every pane
+        let global = match k.code {
+            KeyCode::F(1) => Some(Action::Keys),
+            KeyCode::F(3) => Some(Action::OpenProgram),
+            KeyCode::F(4) => Some(Action::AttachDisk),
+            KeyCode::F(5) => Some(Action::Run),
+            KeyCode::F(6) => Some(Action::Pause),
+            KeyCode::F(7) => Some(Action::Step),
+            KeyCode::F(8) => Some(Action::Step10),
+            KeyCode::F(9) => Some(Action::Reset),
+            _ => None,
+        };
+        if let Some(a) = global {
+            return self.do_action(a);
+        }
+        match k.code {
+            KeyCode::F(10) => return self.open_menu(0),
+            KeyCode::F(2) => return self.cycle_focus(),
+            KeyCode::Char(c) if alt => {
+                if let Some(i) = MENUS.iter().position(|m| m.hot == c.to_ascii_lowercase()) {
+                    return self.open_menu(i);
+                }
+            }
+            _ => {}
+        }
+        if self.backend.is_none() {
+            if k.code == KeyCode::Enter {
+                self.do_action(Action::OpenProgram);
+            }
+            return;
+        }
+        if self.layout == Layout::Console && self.focus != Focus::Console {
+            self.focus = Focus::Console;
+        }
+        match self.focus {
+            Focus::Console => {
+                let bytes = key_bytes(&k);
+                if !bytes.is_empty() {
+                    self.console_scroll = 0;
+                    if let Some(b) = &self.backend {
+                        b.key(&bytes);
+                    }
+                }
+            }
+            Focus::Disasm | Focus::Memory => self.debug_key(k),
+        }
+    }
+
+    pub fn on_paste(&mut self, text: String) {
+        match &mut self.modal {
+            Modal::Prompt(p) => p.text.push_str(text.lines().next().unwrap_or("")),
+            Modal::Picker(p, _) => p.name.push_str(text.lines().next().unwrap_or("")),
+            Modal::Settings(d) => {
+                let f = d.field();
+                if let Some(t) = d.text_mut(f) {
+                    t.push_str(text.lines().next().unwrap_or(""));
+                }
+            }
+            Modal::Message(_) => {}
+            Modal::None => {
+                if self.focus == Focus::Console && self.menu.is_none() {
+                    if let Some(b) = &self.backend {
+                        b.key(text.replace("\r\n", "\n").replace('\r', "\n").as_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    fn cycle_focus(&mut self) {
+        if self.backend.is_none() || self.layout != Layout::Debugger {
+            return;
+        }
+        self.focus = match self.focus {
+            Focus::Console => Focus::Disasm,
+            Focus::Disasm => Focus::Memory,
+            Focus::Memory => Focus::Console,
+        };
+    }
+
+    fn debug_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let page = (self.mem_rows.max(2) - 1) as i64;
+        match k.code {
+            KeyCode::Tab => self.cycle_focus(),
+            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('s') => self.do_action(Action::Step),
+            KeyCode::Char('S') => self.do_action(Action::Step10),
+            KeyCode::Char('c') => self.do_action(Action::Run),
+            KeyCode::Char('p') => self.do_action(Action::Pause),
+            KeyCode::Char('r') => self.do_action(Action::Reset),
+            KeyCode::Char('b') => self.do_action(Action::ToggleBreakpoint),
+            KeyCode::Char('g') => self.do_action(Action::GotoAddress),
+            KeyCode::Char('f') => {
+                self.lower = match self.lower {
+                    Lower::Memory => Lower::Screen,
+                    Lower::Screen => Lower::Csrs,
+                    Lower::Csrs => Lower::Memory,
+                }
+            }
+            KeyCode::Char('.') => self.do_action(Action::FollowPc),
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Up => self.scroll_focused(-1),
+            KeyCode::Down => self.scroll_focused(1),
+            KeyCode::PageUp => self.scroll_focused(-page),
+            KeyCode::PageDown => self.scroll_focused(page),
+            KeyCode::Home if self.focus == Focus::Memory => self.mem_addr = RAM_BASE,
+            _ => {}
+        }
+    }
+
+    /// Scroll the focused pane by `n` rows.
+    fn scroll_focused(&mut self, n: i64) {
+        match self.focus {
+            Focus::Memory => self.scroll_memory(n),
+            Focus::Disasm => self.scroll_dis(n),
+            Focus::Console => {}
+        }
+    }
+
+    pub fn scroll_memory(&mut self, rows: i64) {
+        let ram = self.snap.as_ref().map_or(0, |s| s.ram);
+        let step = (self.mem_bpr as i64) * rows;
+        let max = RAM_BASE as i64 + ram as i64 - 1;
+        self.mem_addr = (self.mem_addr as i64 + step).clamp(RAM_BASE as i64, max.max(RAM_BASE as i64)) as u64;
+    }
+
+    pub fn scroll_dis(&mut self, n: i64) {
+        if self.dis_anchor.is_none() {
+            // leave following the program counter: stay where the listing is now
+            let Some(s) = &self.snap else { return };
+            self.dis_anchor = Some(s.dis_start);
+        }
+        self.dis_shift = (self.dis_shift as i64 + n).clamp(-10_000, 10_000) as i32;
+    }
+
+    // ---- menus
+
+    pub fn open_menu(&mut self, i: usize) {
+        let first = MENUS[i].items.iter().position(|it| it.action.is_some_and(|a| self.enabled(a))).unwrap_or(0);
+        self.menu = Some(MenuState { menu: i, item: first });
+    }
+
+    /// Move the lit item by `dir` (1 or -1), skipping separators and disabled items.
+    fn menu_step(&mut self, dir: i32) {
+        let Some(m) = self.menu else { return };
+        let items = MENUS[m.menu].items;
+        let n = items.len() as i32;
+        let mut i = m.item as i32;
+        for _ in 0..n {
+            i = (i + dir).rem_euclid(n);
+            if items[i as usize].action.is_some_and(|a| self.enabled(a)) {
+                self.menu = Some(MenuState { item: i as usize, ..m });
+                return;
+            }
+        }
+    }
+
+    fn menu_key(&mut self, k: KeyEvent) {
+        let Some(m) = self.menu else { return };
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let n = MENUS.len();
+        match k.code {
+            KeyCode::Esc | KeyCode::F(10) => self.menu = None,
+            KeyCode::Left => self.open_menu((m.menu + n - 1) % n),
+            KeyCode::Right => self.open_menu((m.menu + 1) % n),
+            KeyCode::Up => self.menu_step(-1),
+            KeyCode::Down => self.menu_step(1),
+            KeyCode::Enter => {
+                if let Some(a) = MENUS[m.menu].items.get(m.item).and_then(|it| it.action) {
+                    self.do_action(a);
+                }
+            }
+            KeyCode::Char(c) if alt => {
+                if let Some(i) = MENUS.iter().position(|d| d.hot == c.to_ascii_lowercase()) {
+                    self.open_menu(i);
+                }
+            }
+            KeyCode::Char(c) => {
+                // the first letter of an item picks it
+                let c = c.to_ascii_lowercase();
+                let hit = MENUS[m.menu].items.iter().find(|it| it.action.is_some_and(|a| self.enabled(a)) && it.label.to_ascii_lowercase().starts_with(c));
+                if let Some(a) = hit.and_then(|it| it.action) {
+                    self.do_action(a);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- dialogs
+
+    fn modal_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match std::mem::replace(&mut self.modal, Modal::None) {
+            Modal::None => {}
+            Modal::Message(m) => {
+                if !matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('q')) {
+                    self.modal = Modal::Message(m);
+                }
+            }
+            Modal::Picker(mut p, ret) => match p.key(k) {
+                Outcome::Open => self.modal = Modal::Picker(p, ret),
+                Outcome::Cancel => self.modal = ret.map_or(Modal::None, |d| Modal::Settings(*d)),
+                Outcome::Chosen(path) => self.picked(p.purpose, path, ret),
+            },
+            Modal::Prompt(mut p) => match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => self.submit_prompt(p),
+                KeyCode::Backspace => {
+                    p.text.pop();
+                    p.error.clear();
+                    self.modal = Modal::Prompt(p);
+                }
+                KeyCode::Char('u') if ctrl => {
+                    p.text.clear();
+                    self.modal = Modal::Prompt(p);
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    p.text.push(c);
+                    p.error.clear();
+                    self.modal = Modal::Prompt(p);
+                }
+                _ => self.modal = Modal::Prompt(p),
+            },
+            Modal::Settings(mut d) => {
+                let f = d.field();
+                match k.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => return self.apply_settings(d),
+                    KeyCode::Tab | KeyCode::Down => d.move_sel(1),
+                    KeyCode::BackTab | KeyCode::Up => d.move_sel(-1),
+                    KeyCode::Left | KeyCode::Right if f.kind() == Kind::Choice || f.kind() == Kind::Bool => d.toggle(f),
+                    KeyCode::Char(' ') if f.kind() == Kind::Choice || f.kind() == Kind::Bool => d.toggle(f),
+                    KeyCode::F(4) => return self.browse_setting(d),
+                    KeyCode::Char('b') if ctrl => return self.browse_setting(d),
+                    KeyCode::Char('u') if ctrl => d.clear_field(),
+                    KeyCode::Backspace => d.backspace(),
+                    KeyCode::Char(c) if !ctrl => d.type_char(c),
+                    _ => {}
+                }
+                self.modal = Modal::Settings(d);
+            }
+        }
+    }
+
+    /// Open the file picker for the settings field that is selected.
+    fn browse_setting(&mut self, d: SettingsDlg) {
+        let (title, purpose, cur) = match d.field() {
+            Field::Disk => ("Disk image (a new name makes one)", Purpose::SettingsDisk, d.s.disk.clone()),
+            Field::Wav => ("WAV file for the sound", Purpose::SettingsWav, d.s.wav.clone()),
+            Field::Snapshot => ("Snapshot file", Purpose::SettingsSnapshot, d.s.snapshot.clone()),
+            _ => {
+                self.modal = Modal::Settings(d);
+                return;
+            }
+        };
+        self.open_picker(title, purpose, &cur, Some(Box::new(d)));
+    }
+
+    // ---- mouse
+
+    fn hit_at(&self, col: u16, row: u16) -> Option<Hit> {
+        let p = Position { x: col, y: row };
+        self.hits.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, h)| *h)
+    }
+
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        let hit = self.hit_at(m.column, m.row);
+        match m.kind {
+            MouseEventKind::Moved => {
+                if let Some(ms) = self.menu {
+                    match hit {
+                        Some(Hit::MenuTitle(i)) if i != ms.menu => self.open_menu(i),
+                        Some(Hit::MenuItem(mi, it)) if mi == ms.menu && MENUS[mi].items[it].action.is_some_and(|a| self.enabled(a)) => {
+                            self.menu = Some(MenuState { menu: mi, item: it });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => self.click(m, hit),
+            MouseEventKind::ScrollUp => self.wheel(-1, hit),
+            MouseEventKind::ScrollDown => self.wheel(1, hit),
+            _ => {}
+        }
+    }
+
+    fn wheel(&mut self, dir: i64, hit: Option<Hit>) {
+        if let Modal::Picker(p, _) = &mut self.modal {
+            p.scroll_by(3 * dir as i32);
+            return;
+        }
+        if !matches!(self.modal, Modal::None) || self.menu.is_some() {
+            return;
+        }
+        match hit {
+            Some(Hit::Pane(Focus::Console)) => {
+                self.console_scroll = if dir < 0 { self.console_scroll + 3 } else { self.console_scroll.saturating_sub(3) };
+            }
+            Some(Hit::Pane(Focus::Memory)) | Some(Hit::LowerPane) if self.lower == Lower::Memory => self.scroll_memory(3 * dir),
+            Some(Hit::Pane(Focus::Disasm)) | Some(Hit::DisGutter(_)) => self.scroll_dis(3 * dir),
+            Some(Hit::Regs) => self.reg_scroll = (self.reg_scroll as i64 + 3 * dir).clamp(0, 32) as usize,
+            _ => {}
+        }
+    }
+
+    fn click(&mut self, m: MouseEvent, hit: Option<Hit>) {
+        let now = Instant::now();
+        let double = self.last_click.is_some_and(|(t, c, r)| now.duration_since(t) < DOUBLE_CLICK && c == m.column && r == m.row);
+        self.last_click = if double { None } else { Some((now, m.column, m.row)) };
+
+        if !matches!(self.modal, Modal::None) {
+            return self.modal_click(hit, double);
+        }
+        if let Some(ms) = self.menu {
+            match hit {
+                Some(Hit::MenuItem(mi, it)) => {
+                    if let Some(a) = MENUS[mi].items[it].action {
+                        self.do_action(a);
+                    }
+                }
+                Some(Hit::MenuTitle(i)) if i == ms.menu => self.menu = None,
+                Some(Hit::MenuTitle(i)) => self.open_menu(i),
+                _ => self.menu = None,
+            }
+            return;
+        }
+        match hit {
+            Some(Hit::MenuTitle(i)) => self.open_menu(i),
+            Some(Hit::Pane(f)) => {
+                if self.layout == Layout::Debugger {
+                    self.focus = f;
+                }
+            }
+            Some(Hit::DisGutter(addr)) => {
+                self.focus = Focus::Disasm;
+                let on = self.snap.as_ref().is_some_and(|s| !s.breakpoints.contains(&addr));
+                self.send(Cmd::Break(addr, on));
+            }
+            Some(Hit::OpenProgramButton) => self.do_action(Action::OpenProgram),
+            _ => {}
+        }
+    }
+
+    fn modal_click(&mut self, hit: Option<Hit>, double: bool) {
+        match std::mem::replace(&mut self.modal, Modal::None) {
+            Modal::None => {}
+            Modal::Message(m) => {
+                if hit != Some(Hit::MsgOk) {
+                    self.modal = Modal::Message(m);
+                }
+            }
+            Modal::Picker(mut p, ret) => {
+                let outcome = match hit {
+                    Some(Hit::PickRow(i)) if double => p.open_row(i),
+                    Some(Hit::PickRow(i)) => {
+                        p.select(i);
+                        if let Some(e) = p.entries.get(i).filter(|e| !e.dir) {
+                            p.name = e.name.clone();
+                        }
+                        Outcome::Open
+                    }
+                    Some(Hit::PickUp) => {
+                        p.go_up();
+                        Outcome::Open
+                    }
+                    Some(Hit::PickHidden) => {
+                        p.toggle_hidden();
+                        Outcome::Open
+                    }
+                    Some(Hit::PickOk) => p.accept(),
+                    Some(Hit::PickCancel) => Outcome::Cancel,
+                    _ => Outcome::Open,
+                };
+                match outcome {
+                    Outcome::Open => self.modal = Modal::Picker(p, ret),
+                    Outcome::Cancel => self.modal = ret.map_or(Modal::None, |d| Modal::Settings(*d)),
+                    Outcome::Chosen(path) => self.picked(p.purpose, path, ret),
+                }
+            }
+            Modal::Prompt(p) => match hit {
+                Some(Hit::PromptOk) => self.submit_prompt(p),
+                Some(Hit::PromptCancel) => {}
+                _ => self.modal = Modal::Prompt(p),
+            },
+            Modal::Settings(mut d) => match hit {
+                Some(Hit::SetField(i)) => {
+                    d.sel = i;
+                    let f = FIELDS[i];
+                    if matches!(f.kind(), Kind::Bool | Kind::Choice) {
+                        d.toggle(f);
+                    }
+                    self.modal = Modal::Settings(d);
+                }
+                Some(Hit::SetBrowse(i)) => {
+                    d.sel = i;
+                    self.browse_setting(d);
+                }
+                Some(Hit::SetOk) => self.apply_settings(d),
+                Some(Hit::SetCancel) => {}
+                _ => self.modal = Modal::Settings(d),
+            },
+        }
+    }
+}
+
+pub fn help_message() -> Message {
+    let l = |s: &str| s.to_string();
+    Message {
+        title: "Keys".into(),
+        lines: vec![
+            l("Anywhere"),
+            l("  F10 or Alt-F/E/M/V/H   open a menu          Ctrl-Q   quit"),
+            l("  F3 open program   F4 attach disk   F2 next pane   F1 this help"),
+            l("  F5 run   F6 pause   F7 step   F8 step 10   F9 reset"),
+            l(""),
+            l("Console pane (the guest's keyboard)"),
+            l("  every key goes to the program, so Ctrl-C reaches it too."),
+            l("  Mouse wheel scrolls back. Paste with your terminal's paste."),
+            l(""),
+            l("Disassembly and memory panes (click one, or F2)"),
+            l("  s step   S step 10   c continue   p pause   r reset"),
+            l("  b toggle breakpoint at pc   g go to address   . follow pc"),
+            l("  f cycle the lower pane (memory, display, CSRs)"),
+            l("  arrows, PgUp, PgDn, mouse wheel scroll   Tab next pane   q quit"),
+            l("  click an address in the disassembly to set a breakpoint"),
+            l(""),
+            l("Menus and dialogs"),
+            l("  Up/Down/Left/Right move, Enter picks, Esc closes; the mouse works"),
+            l("  File picker: type a name, Tab completes, Alt-Up parent, Alt-H hidden"),
+            l("  Settings: Tab/Up/Down fields, Space toggles, F4 browse, Enter OK"),
+        ],
+    }
+}
+
+pub fn about_message() -> Message {
+    Message {
+        title: "About Pebble".into(),
+        lines: vec![
+            format!("Pebble {}", env!("CARGO_PKG_VERSION")),
+            "A 64-bit RISC-V (RV64IMAC, Sv39) virtual computer with a".into(),
+            "console, keyboard, timer, disk, sound and display.".into(),
+            String::new(),
+            "Run a program headless with `pebble run`; see `pebble help`.".into(),
+        ],
+    }
+}
+
+/// A short name for the machine mode.
+pub fn prv_name(prv: u8) -> &'static str {
+    match prv {
+        0 => "U",
+        1 => "S",
+        3 => "M",
+        _ => "?",
+    }
+}
+
+/// `DiskSpec` for display.
+pub fn disk_label(d: &Option<DiskSpec>) -> String {
+    d.as_ref().map_or_else(|| "none".to_string(), |d| d.path.clone())
+}
