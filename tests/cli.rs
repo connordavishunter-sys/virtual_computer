@@ -36,6 +36,29 @@ fn include_demo_runs() {
 }
 
 #[test]
+fn incbin_embeds_a_text_file_in_the_current_section() {
+    let dir = tmp("incbin");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/blob.txt"), "AB\nC").unwrap();
+    std::fs::write(
+        dir.join("main.asm"),
+        "li r1, text\nli r2, text_end\nsub r2, r1\nst64 [r0 + CON_DEC], r2\nhalt\n.data\ntext: .incbin \"sub/blob.txt\"\ntext_end:\n.byte 7\n",
+    )
+    .unwrap();
+    let a = vcomp::asm::assemble_file(dir.join("main.asm").to_str().unwrap()).unwrap();
+    let at = a.symbols["text"] as usize - 0x100;
+    assert_eq!(&a.image[at..at + 4], b"AB\nC", "the file's bytes, with no terminator");
+    assert_eq!(a.image[at + 4], 7, "and the next byte follows directly");
+    let o = vcomp(&["run", dir.join("main.asm").to_str().unwrap()]);
+    assert_eq!(stdout(&o), "4");
+    // a missing file is an error that names the file
+    std::fs::write(dir.join("bad.asm"), ".incbin \"nope.bin\"\n").unwrap();
+    let o = vcomp(&["run", dir.join("bad.asm").to_str().unwrap()]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("nope.bin"));
+}
+
+#[test]
 fn include_errors_name_the_included_file() {
     let dir = tmp("inc");
     std::fs::create_dir_all(&dir).unwrap();

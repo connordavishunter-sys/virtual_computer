@@ -15,6 +15,7 @@
 //! ```text
 //! label:  mnemonic operands   ; comment
 //! .include "file.asm"                      textual include, relative to the including file
+//! .incbin "file"                           the bytes of a (UTF-8 text) file, in the current section
 //! .text / .data                            switch section (default .text)
 //! .equ NAME, expr             constant (may only use earlier constants)
 //! .org expr / .align expr / .space n[, fill]
@@ -753,6 +754,15 @@ impl Parser {
                     return Err(PErr::Msg("includes are nested too deeply".to_string()));
                 }
                 self.parse_source(Some(&found.name), found.key, &found.text, res).map_err(PErr::Full)?;
+            }
+            "incbin" => {
+                if ops.len() != 1 {
+                    return Err(PErr::Msg(".incbin needs a quoted file name".to_string()));
+                }
+                let path = String::from_utf8(parse_string_literal(&ops[0])?)
+                    .map_err(|_| PErr::Msg("file name is not UTF-8".to_string()))?;
+                let found = res(&path, self.cur_file.as_deref())?;
+                self.push(Item::Data(found.text.into_bytes()), line);
             }
             _ => self.directive_plain(name, rest, ops, line)?,
         }

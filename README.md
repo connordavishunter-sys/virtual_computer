@@ -17,6 +17,7 @@ echo hello | ./target/release/vcomp run examples/echo.asm    # keyboard from std
 ./target/release/vcomp run examples/macro_demo.asm    # FizzBuzz with macros (see "Macros")
 ./target/release/vcomp run examples/monitor.asm --disk demo.img --disk-size 64K   # a command line (see "Monitor")
 ./target/release/vcomp fs ls demo.img                                             # its files (see "File system")
+./target/release/vcomp run examples/forth.asm                                    # a compiling Forth (see "Forth")
 ./target/release/vcomp asm examples/hello.asm -o hello.bin --symbols
 ./target/release/vcomp disasm hello.bin   # base 0x100
 cargo test
@@ -315,6 +316,69 @@ the same address.
 - It uses registers `r1`-`r9` in helper routines and `r10`-`r13` in command handlers, and the
   `console.asm`, `disk.asm`, `fs.asm` and `macros.asm` libraries from `examples/lib`.
 
+## Forth
+`examples/forth.asm` is a compiling Forth written in vcomp assembly (about 12 KB, 150 words). You type
+at it like the monitor, and it turns each `: name ... ;` into real vcomp machine code, not a list of
+addresses to interpret:
+
+```
+vcomp run examples/forth.asm                      # type at it; bye (or end of input) quits
+vcomp run examples/forth.asm --disk demo.img      # adds INCLUDE name, for source kept on the disk
+```
+```
+: sq dup * ;                 \ compiles   push lr ; call dup ; call * ; pop lr ; ret
+7 sq .                       \ 49
+: fact dup 1 > if dup 1- recurse * then ;
+20 fact .                    \ 2432902008176640000
+: squares 10 1 do i dup * . loop ;
+create tbl 5 cells allot                 \ CREATE ... DOES> make new defining words
+: const create , does> @ ;   42 const answer   answer .
+```
+
+After a line the Forth prints ` ok` (or ` compiled` when a definition is still open), echoing what you
+typed so that a piped session reads as a transcript. Numbers take `-`, a base prefix (`$ff`, `#10`,
+`%101`) or a character literal (`'A'`), otherwise they are read in `BASE`. Names are not case sensitive.
+
+**Words.** The kernel (assembly) has the stack words (`DUP DROP SWAP OVER ROT -ROT ?DUP PICK DEPTH >R R> R@`),
+arithmetic and logic (`+ - * / MOD /MOD NEGATE AND OR XOR INVERT LSHIFT RSHIFT 1+ 1- 2* 2/`), comparisons
+(`= <> < > <= >= U< U> 0= 0<`, true is -1), memory (`@ ! C@ C! +! MOVE FILL COUNT HERE ALLOT , C,`),
+the compiler (`: ; IMMEDIATE POSTPONE LITERAL ' ['] EXECUTE COMPILE, [ ] RECURSE EXIT CREATE DOES> >BODY STATE
+LATEST`), control flow (`IF ELSE THEN BEGIN UNTIL AGAIN WHILE REPEAT DO ?DO LOOP +LOOP LEAVE UNLOOP I J`),
+strings and comments (`." S" CHAR [CHAR] ( \`), I/O (`EMIT CR TYPE KEY ACCEPT . U. .R U.R`), and `WORDS EVALUATE
+INCLUDE BYE ABORT TIMEMS`. `examples/forth/prelude.fs` is Forth source the kernel embeds with `.incbin` and compiles
+when it starts, so it is made of the same machine code as your own words: `NIP TUCK 2DUP 2DROP 2SWAP 2OVER ABS
+MIN MAX WITHIN */ 2@ 2! ERASE VARIABLE CONSTANT HEX DECIMAL SPACE SPACES .S ? CASE OF ENDOF ENDCASE DUMP`.
+
+**`INCLUDE name`** reads a file from the disk (see "File system") and interprets it; files can include
+files. `vcomp fs put demo.img examples/forth/primes.fs`, then `include primes.fs` and `60 primes`.
+`examples/forth/fizzbuzz.fs` and `primes.fs` are small programs to load that way.
+
+**How it works.**
+- *Subroutine threading.* `call` leaves its return address in `lr`, so a definition starts with `push lr` and
+  ends with `pop lr ; ret`, and each word in it is one `call rel32`. Literals are `li r1, n` plus a two-instruction
+  push; a few primitives could be inlined, but none are.
+- *Stacks.* The data stack is `r13` (growing down, `r13` points at the top, nothing is cached in registers); the
+  return stack is the hardware `sp`. `>R`, `R>` and the two cells a `DO` loop keeps live there. A guard value
+  just below the bottom of the data stack is checked after every word typed at the prompt, so
+  `1 +` is a `stack underflow` even though the stack looks empty afterwards.
+- *Control flow* compiles native `beq`/`bne`/`jmp` with their offsets patched when the structure closes. The items kept
+  on the data stack carry a tag, so `BEGIN 1 THEN` is `control structure mismatch` instead of a patch into finished code.
+  `DO` keeps the limit and the index biased by `0x8000000000000000`, so `LOOP` ends exactly when the sum overflows, which
+  makes loops around the largest and smallest numbers work.
+- *Dictionary.* Entries are `link, xt, flags|length, name`. The built-ins are a table in `.data` linked at boot;
+  your words are built upward from `0x8000`. Lookup is a linear walk, newest first.
+- *Memory map.* kernel and prelude at `0x100` (they must stay below `0x7000`), file system buffers `0x7000`-`0x7bff`,
+  dictionary from `0x8000`, then going down from the top of RAM: return stack (16 KB), data stack (16 KB), a 32 KB
+  buffer holding the file `INCLUDE` is reading.
+- *Mistakes do not stop it.* An unknown word prints `name ?`, a half-made definition is thrown away along with
+  the space it took, and the stacks are reset. The monitor's fault handlers are here too: a memory fault or a divide by
+  zero is reported with the address and you are back at the prompt.
+- *Waiting for keys* works like the monitor's: `wfi` between PIT ticks, so an idle Forth uses almost no CPU.
+
+Speed on the emulator: a million iterations of `DO I DROP LOOP` take about 0.4 s and `25 fib` about 0.2 s.
+Not here (yet): double-cell numbers, `FIND`/`WORD` and the parsing words beyond `PARSE-NAME`, floating point,
+`VALUE`/`TO`, `BLOCK`. The tests are in `tests/forth.rs`.
+
 ## Assembly syntax
 `label:`, `; comment`, `.equ NAME, v`, `.org` (a program that starts with `.org` is meant to be loaded there by
 something else: `vcomp asm --strip` and `Assembled::origin`), `.align`, `.space n[, fill]`,
@@ -334,6 +398,8 @@ including file's section is restored when the included file ends, and a file tha
 program starts at its first `.text` line, include code libraries *after* the main code (or begin
 with a `jmp`); see `examples/include_demo.asm` and `examples/lib/console.asm`. `.include` needs a
 real file, so it works with `vcomp run/asm/tui` and `asm::assemble_file`, not `asm::assemble`.
+`.incbin "file"` puts the bytes of a text file (found the same way) into the current section, with
+no terminator: a program can carry its own source, as `examples/forth.asm` does with its prelude.
 
 ## Macros
 `.macro name params` ... `.endm` defines text that is pasted in wherever `name` is used as an
