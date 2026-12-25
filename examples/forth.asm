@@ -1922,8 +1922,8 @@ run_text:
         call    parse_name
         cmpi    r2, 0
         beq     inc_noname
-        cmpi    r2, 16
-        bgeu    inc_nofile              ; too long to be a file name
+        cmpi    r2, 64
+        bgeu    inc_nofile              ; too long to be a path
         li      r3, namebuf
         mov     r4, r2
 inc_copy:
@@ -1941,11 +1941,11 @@ inc_copied:
         cmpi    r1, FSE_OK
         bne     fs_fail
         li      r1, namebuf
-        call    fs_find
-        cmpi    r1, 0
-        beq     inc_nofile
-        mov     r10, r1                 ; the entry
-        ld64    r11, [r10 + 24]         ; the size
+        call    fs_open
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        li      r10, FS_ENT
+        ld64    r11, [r10 + FSX_SIZE]   ; the size
         li      r2, v_filetop
         ld64    r12, [r2]               ; where the text goes
         mov     r3, r11
@@ -1960,9 +1960,8 @@ inc_copied:
         li      r2, v_filetop
         st64    [r2], r3                ; includes inside this one load after it
         push    r3
-        mov     r1, r10
-        mov     r2, r12
-        call    fs_read
+        mov     r1, r12
+        call    fs_load
         cmpi    r1, FSE_OK
         bne     fs_fail
         mov     r1, r12
@@ -2043,7 +2042,7 @@ v_leaves:       .quad 0
 v_loops:        .quad 0
 v_wordaddr:     .quad 0
 v_wordlen:      .quad 0
-namebuf:        .space 32
+namebuf:        .space 64
 pad:            .space 80
 pad_end:
 tib:            .space TIB_SIZE + 1
@@ -2072,16 +2071,26 @@ n_fault_memory:  .string "memory fault"
 n_fault_divide:  .string "divide by zero"
 
 ; FSE_* status -> message
-fs_errors:      .quad   fe_ok, fe_disk, fe_nofs, fe_damaged, fe_nofile, fe_full, fe_dirfull, fe_name, fe_size
+fs_errors:      .quad   fe_ok, fe_disk, fe_nofs, fe_damaged, fe_nofile, fe_full, fe_name, fe_size
+                .quad   fe_old, fe_exists, fe_notdir, fe_isdir, fe_notempty, fe_ro, fe_path, fe_self, fe_noexec, fe_noram
 fe_ok:          .string "ok"
 fe_disk:        .string "no disk, or the host could not read the image (start vcomp with --disk FILE)"
 fe_nofs:        .string "no file system on this disk"
 fe_damaged:     .string "the file system is damaged"
 fe_nofile:      .string "no such file"
 fe_full:        .string "the disk is full"
-fe_dirfull:     .string "the directory is full"
 fe_name:        .string "bad file name"
 fe_size:        .string "bad size"
+fe_old:         .string "this is an old version 1 disk"
+fe_exists:      .string "name taken"
+fe_notdir:      .string "not a directory"
+fe_isdir:       .string "that is a directory"
+fe_notempty:    .string "not empty"
+fe_ro:          .string "read-only"
+fe_path:        .string "bad path"
+fe_self:        .string "bad move"
+fe_noexec:      .string "not executable"
+fe_noram:       .string "not enough RAM"
 
 ; the library of words written in Forth, interpreted at start-up
 prelude:        .incbin "forth/prelude.fs"

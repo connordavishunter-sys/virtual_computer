@@ -108,22 +108,22 @@ fn quit_takes_an_exit_code() {
 
 #[test]
 fn poke_and_dump_agree_and_format_rows_exactly() {
-    let s = session("poke 2000 48 69 21 7a\nd 2000 4\n", None);
-    let row = format!("00002000: 48 69 21 7a{} |Hi!z|\n", "   ".repeat(12));
+    let s = session("poke 5000 48 69 21 7a\nd 5000 4\n", None);
+    let row = format!("00005000: 48 69 21 7a{} |Hi!z|\n", "   ".repeat(12));
     assert!(s.out.contains(&row), "{}", s.out);
 
     // two rows, the second one partial; default length is 0x80
-    let s = session("poke 3000 41 42 43 44 45 46 47 48\npoke 3008 49 4a 4b 4c 4d 4e 4f 50\npoke 3010 51 7f 00\nd 3000 13\n", None);
-    assert!(s.out.contains("00003000: 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 |ABCDEFGHIJKLMNOP|\n"), "{}", s.out);
-    assert!(s.out.contains(&format!("00003010: 51 7f 00{} |Q..|\n", "   ".repeat(13))), "{}", s.out);
-    let s = session("d 4000\n", None);
+    let s = session("poke 5400 41 42 43 44 45 46 47 48\npoke 5408 49 4a 4b 4c 4d 4e 4f 50\npoke 5410 51 7f 00\nd 5400 13\n", None);
+    assert!(s.out.contains("00005400: 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 |ABCDEFGHIJKLMNOP|\n"), "{}", s.out);
+    assert!(s.out.contains(&format!("00005410: 51 7f 00{} |Q..|\n", "   ".repeat(13))), "{}", s.out);
+    let s = session("d 6000\n", None);
     assert_eq!(s.out.matches("|................|").count(), 8, "0x80 bytes is eight rows");
 }
 
 #[test]
 fn numbers_may_be_hex_prefixed_hex_upper_case_or_decimal() {
-    let s = session("poke 0x2000 0xAb #10 Ff\nd #8192 4\nd 2000 #4\n", None);
-    let row = format!("00002000: ab 0a ff 00{} |....|\n", "   ".repeat(12));
+    let s = session("poke 0x5000 0xAb #10 Ff\nd #20480 4\nd 5000 #4\n", None);
+    let row = format!("00005000: ab 0a ff 00{} |....|\n", "   ".repeat(12));
     assert_eq!(s.out.matches(&row).count(), 2, "{}", s.out);
 }
 
@@ -140,7 +140,7 @@ fn dump_does_not_touch_the_device_window() {
 fn bad_commands_say_so_and_the_prompt_comes_back() {
     let long = "x".repeat(300);
     let many = (0..17).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
-    let input = format!("frobnicate\npoke\npoke 2000\npoke zz 1\npoke 2000 100\nd 2000 xyz\nread 1\ni {many}\n{long}\n\n   \ninfo\n");
+    let input = format!("frobnicate\npoke\npoke 5000\npoke zz 1\npoke 5000 100\nd 5000 xyz\nread 1\ni {many}\n{long}\n\n   \ninfo\n");
     let s = session(&input, None);
     for want in [
         "unknown command 'frobnicate' (try help)",
@@ -152,8 +152,8 @@ fn bad_commands_say_so_and_the_prompt_comes_back() {
     ] {
         assert!(s.out.contains(want), "missing {want:?} in {}", s.out);
     }
-    assert!(s.out.matches("not a number").count() >= 2, "both `poke zz 1` and `d 2000 xyz`");
-    assert!(s.out.matches("missing argument").count() >= 3, "`poke`, `poke 2000` and `read 1`");
+    assert!(s.out.matches("not a number").count() >= 2, "both `poke zz 1` and `d 5000 xyz`");
+    assert!(s.out.matches("missing argument").count() >= 3, "`poke`, `poke 5000` and `read 1`");
     assert!(s.out.ends_with("> "), "still prompting at the end");
     assert!(s.out.contains("ram:  0x100000 bytes\n"), "the final info ran: it is still alive");
     assert_eq!(s.result, Ok(0));
@@ -193,18 +193,18 @@ fn read_and_write_move_sectors_between_ram_and_disk() {
         *b = (i % 200) as u8 + 1;
     }
     let before = disk.clone();
-    // read sector 2 to 0x4000, check, scribble, write it to sector 5, and two sectors back from 0
-    let input = "read 2 4000\nd 4000 4\nd 41fc 4\npoke 4000 aa bb\nwrite 5 4000\nwrite 6 3ffe 2\n";
+    // read sector 2 to 0x6000, check, scribble, write it to sector 5, and two sectors back from 0
+    let input = "read 2 6000\nd 6000 4\nd 61fc 4\npoke 6000 aa bb\nwrite 5 6000\nwrite 6 5ffe 2\n";
     let s = session(input, Some(disk));
     assert_eq!(s.out.matches("ok\n").count(), 3, "{}", s.out);
-    assert!(s.out.contains("00004000: 01 02 03 04"), "{}", s.out);
-    assert!(s.out.contains("000041fc: 6d 6e 6f 70"), "the last bytes of the sector: {}", s.out);
+    assert!(s.out.contains("00006000: 01 02 03 04"), "{}", s.out);
+    assert!(s.out.contains("000061fc: 6d 6e 6f 70"), "the last bytes of the sector: {}", s.out);
     assert_eq!(s.disk[..5 * 512], before[..5 * 512], "nothing before sector 5 changed");
     assert_eq!(&s.disk[5 * 512..5 * 512 + 4], &[0xaa, 0xbb, 3, 4]);
     assert_eq!(&s.disk[5 * 512 + 4..6 * 512], &before[2 * 512 + 4..3 * 512]);
-    assert_eq!(&s.disk[6 * 512..6 * 512 + 3], &[0, 0, 0xaa], "write 6 3ffe 2: two sectors from 0x3ffe");
-    // `write 6 3ffe 2` is two sectors, 6 and 7: RAM 0x3ffe..0x43fe, whose second half is the tail
-    // of the sector that was read (0x41fe, 0x41ff) and then zeros
+    assert_eq!(&s.disk[6 * 512..6 * 512 + 3], &[0, 0, 0xaa], "write 6 5ffe 2: two sectors from 0x5ffe");
+    // `write 6 5ffe 2` is two sectors, 6 and 7: RAM 0x5ffe..0x63fe, whose second half is the tail
+    // of the sector that was read (0x61fe, 0x61ff) and then zeros
     let mut seven = vec![0u8; 512];
     seven[..2].copy_from_slice(&before[2 * 512 + 510..3 * 512]);
     assert_eq!(s.disk[7 * 512..], seven[..]);
@@ -212,9 +212,9 @@ fn read_and_write_move_sectors_between_ram_and_disk() {
 
 #[test]
 fn disk_problems_are_reported_in_words() {
-    let s = session("read 0 2000\nrun 1\n", None);
+    let s = session("read 0 5000\nrun 1\n", None);
     assert_eq!(s.out.matches("disk: no disk attached").count(), 2, "{}", s.out);
-    let s = session("read 4 2000\nread 3 2000 2\nread 0 fffff00 2\nwrite 0 ffffffffffffff00\nread 0 2000 0\n", Some(vec![0; 4 * 512]));
+    let s = session("read 4 5000\nread 3 5000 2\nread 0 fffff00 2\nwrite 0 ffffffffffffff00\nread 0 5000 0\n", Some(vec![0; 4 * 512]));
     assert_eq!(s.out.matches("disk: those sectors are not on the disk").count(), 2, "{}", s.out);
     assert_eq!(s.out.matches("disk: that address range is not inside RAM").count(), 2, "{}", s.out);
     assert_eq!(s.out.matches("ok\n").count(), 1, "a zero-sector read is fine: {}", s.out);
@@ -247,7 +247,7 @@ fn go_calls_code_that_poke_wrote() {
     // li r1, 0x2a ; st64 [r0 + SYS_EXIT], r1 -- assembled by hand would be fragile, so use the assembler
     let code = assemble("li r1, 7\nret\n").unwrap().image;
     let pokes: String = code.iter().map(|b| format!(" {b:x}")).collect();
-    let s = session(&format!("poke 4000{pokes}\ngo 4000\ninfo\n"), None);
+    let s = session(&format!("poke 6000{pokes}\ngo 6000\ninfo\n"), None);
     assert!(s.out.matches("ram:  0x100000").count() >= 2, "go returned: {}", s.out);
     assert_eq!(s.result, Ok(0));
 }

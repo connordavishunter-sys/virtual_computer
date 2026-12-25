@@ -1,5 +1,6 @@
-//! The file system, from both sides: the host library (src/fs.rs) and the guest driver
-//! (examples/lib/fs.asm, reached through the monitor). They must agree on every byte.
+//! The file system from the guest side: examples/lib/fs.asm, reached through the monitor and
+//! compared with the host library (src/fs.rs, tested on its own in tests/vcfs2.rs). Both must
+//! build the same disk, byte for byte, and say the same things about mistakes.
 
 use std::cell::RefCell;
 use std::io::{Cursor, Write};
@@ -7,7 +8,7 @@ use std::rc::Rc;
 use vcomp::asm::{assemble, assemble_file};
 use vcomp::cpu::Cpu;
 use vcomp::disk::Storage;
-use vcomp::fs::{valid_name, Fs, FsError, MAGIC};
+use vcomp::fs::{format_time, valid_name, Fs, FsError, F_EXEC, F_RO};
 use vcomp::isa::LOAD_ADDR;
 
 // ---------------------------------------------------------------- helpers
@@ -70,12 +71,16 @@ fn monitor_image() -> Vec<u8> {
 
 /// Type `input` at the monitor with `disk` attached; return what it printed and the disk afterwards.
 fn monitor(input: &str, disk: Vec<u8>) -> Session {
+    monitor_with_ram(input, disk, 1 << 20)
+}
+
+fn monitor_with_ram(input: &str, disk: Vec<u8>, ram: usize) -> Session {
     let out = Buf::default();
-    let mut cpu = Cpu::new(1 << 20, Box::new(Cursor::new(input.as_bytes().to_vec())), Box::new(out.clone()));
+    let mut cpu = Cpu::new(ram, Box::new(Cursor::new(input.as_bytes().to_vec())), Box::new(out.clone()));
     let disk = Rc::new(RefCell::new(disk));
     cpu.attach_disk(Box::new(Shared(disk.clone())));
     cpu.load_image(&monitor_image()).unwrap();
-    cpu.run(200_000_000).unwrap_or_else(|f| panic!("the monitor faulted: {f:?}"));
+    cpu.run(600_000_000).unwrap_or_else(|f| panic!("the monitor faulted: {f:?}"));
     let out = String::from_utf8_lossy(&out.0.borrow()).to_string();
     let disk = disk.borrow().clone();
     Session { out, disk }
@@ -86,421 +91,562 @@ fn blank(sectors: usize) -> Vec<u8> {
 }
 
 /// A disk formatted by the host.
-fn formatted(sectors: usize, dir: u64) -> Vec<u8> {
+fn formatted(sectors: usize) -> Vec<u8> {
     let mut d = Mem(blank(sectors));
-    Fs::mkfs(&mut d, dir).unwrap();
+    Fs::mkfs(&mut d).unwrap();
     d.0
 }
 
 /// `n` bytes of the monitor's own code, which is in RAM at 0x100 and never changes: handy data
-/// that the guest can `save` without typing it in.
+/// that the guest can `save` without typing it in. `save NAME 100 #n` stores exactly this.
 fn code(n: usize) -> Vec<u8> {
     monitor_image()[..n].to_vec()
 }
 
-// ---------------------------------------------------------------- the host library
+/// The time every file gets in these tests: the guest is told with `clock`, the host with set_time.
+const T: u64 = 1_700_000_000;
+const START: &str = "clock #1700000000\n";
 
-#[test]
-fn names_follow_the_rules() {
-    for ok in ["a", "_", "hello", "a.b-c_d", "A9", "_9", "abcdefghijklmno"] {
-        assert!(valid_name(ok), "{ok}");
+/// What the monitor printed in answer to `input`: the banner, the prompts and the echo of each
+/// typed line are removed.
+fn replies(out: &str, input: &str) -> String {
+    let banner = out.find("run:  programs load at").map(|i| out[i..].find('\n').unwrap() + i + 1).unwrap();
+    let mut rest = &out[banner..];
+    let mut got = String::new();
+    for line in input.lines() {
+        let echo = format!("> {line}\n");
+        let i = rest.find(&echo).unwrap_or_else(|| panic!("no prompt for '{line}' in {out}"));
+        got += &rest[..i];
+        rest = &rest[i + echo.len()..];
     }
-    for bad in ["", "9a", "-a", ".a", "abcdefghijklmnop", "a b", "a/b", "a:b", "a@b", "a[b", "a`b", "a{b", "é"] {
-        assert!(!valid_name(bad), "{bad}");
+    got + rest.strip_suffix("> ").unwrap_or(rest)
+}
+
+/// Build a disk of `sectors` sectors two ways: by typing `input` at the monitor (after `mkfs`, with
+/// the clock fixed), and by running `ops` on the host library. The two disks must be the same.
+/// Returns what the monitor said.
+fn agree(sectors: usize, input: &str, ops: impl FnOnce(&mut Fs)) -> String {
+    let typed = format!("{START}mkfs\n{input}fsck\n");
+    let guest = monitor(&typed, blank(sectors));
+    let mut d = Mem(blank(sectors));
+    Fs::mkfs(&mut d).unwrap();
+    {
+        let mut fs = Fs::mount(&mut d).unwrap();
+        fs.set_time(T);
+        ops(&mut fs);
     }
-}
-
-#[test]
-fn mkfs_lays_out_the_superblock_and_an_empty_directory() {
-    let mut d = Mem(vec![0xAA; 100 * 512]);
-    Fs::mkfs(&mut d, 2).unwrap();
-    assert_eq!(&d.0[0..8], b"VCFS\0\0\0\x01");
-    assert_eq!(u64::from_le_bytes(d.0[0..8].try_into().unwrap()), MAGIC);
-    let word = |i: usize| u64::from_le_bytes(d.0[i * 8..i * 8 + 8].try_into().unwrap());
-    assert_eq!((word(1), word(2), word(3)), (100, 2, 3), "total, directory sectors, first data sector");
-    assert!(d.0[32..512].iter().all(|b| *b == 0), "the rest of the superblock is zeros");
-    assert!(d.0[512..3 * 512].iter().all(|b| *b == 0), "the directory is empty");
-    assert!(d.0[3 * 512..].iter().all(|b| *b == 0xAA), "file data is left alone");
-    let fs = Fs::mount(&mut d).unwrap();
-    assert_eq!((fs.total_sectors(), fs.free_sectors(), fs.files().count()), (100, 97, 0));
-    assert!(fs.check().is_empty());
-}
-
-#[test]
-fn files_round_trip_and_replace() {
-    let mut d = Mem(blank(64));
-    Fs::mkfs(&mut d, 1).unwrap();
-    let mut fs = Fs::mount(&mut d).unwrap();
-    let big: Vec<u8> = (0..1300u32).map(|i| (i * 7) as u8).collect();
-    fs.write("big", &big).unwrap();
-    fs.write("small", b"hi").unwrap();
-    fs.write("empty", b"").unwrap();
-    assert_eq!(fs.read("big").unwrap(), big);
-    assert_eq!(fs.read("small").unwrap(), b"hi");
-    assert_eq!(fs.read("empty").unwrap(), b"");
-    assert_eq!(fs.find("big").unwrap().sectors(), 3);
-    assert_eq!(fs.find("small").unwrap().start, 2 + 3, "files follow each other");
-    assert_eq!(fs.free_sectors(), 64 - 2 - 3 - 1);
-
-    fs.write("small", b"hello again").unwrap();
-    assert_eq!(fs.read("small").unwrap(), b"hello again");
-    assert_eq!(fs.files().count(), 3, "replaced, not added");
-    assert!(fs.check().is_empty());
-
-    // it is all on the disk: a fresh mount sees the same
-    drop(fs);
-    let mut fs = Fs::mount(&mut d).unwrap();
-    assert_eq!(fs.read("big").unwrap(), big);
-    assert_eq!(fs.files().map(|e| e.name.clone()).collect::<Vec<_>>(), ["big", "small", "empty"]);
-}
-
-#[test]
-fn space_is_reused_first_fit_and_the_tail_is_zeros() {
-    let mut d = Mem(vec![0xEE; 40 * 512]);
-    Fs::mkfs(&mut d, 1).unwrap();
-    let mut fs = Fs::mount(&mut d).unwrap();
-    fs.write("a", &[1; 512]).unwrap(); // sector 2
-    fs.write("b", &[2; 1024]).unwrap(); // sectors 3-4
-    fs.write("c", &[3; 100]).unwrap(); // sector 5
-    fs.remove("b").unwrap();
-    fs.write("d", &[4; 513]).unwrap(); // two sectors: fits exactly in b's hole
-    assert_eq!(fs.find("d").unwrap().start, 3);
-    fs.write("e", &[5; 1]).unwrap(); // the hole is full, so it goes after c
-    assert_eq!(fs.find("e").unwrap().start, 6);
-    fs.remove("a").unwrap();
-    fs.write("f", &[6; 512]).unwrap(); // a's old sector
-    assert_eq!(fs.find("f").unwrap().start, 2);
-    assert!(fs.check().is_empty());
-    drop(fs);
-    // the padding after "c" in its sector is zeros, not what was on the disk before
-    assert!(d.0[5 * 512 + 100..6 * 512].iter().all(|b| *b == 0));
-}
-
-#[test]
-fn a_replacement_may_reuse_its_own_old_sectors() {
-    let mut d = Mem(blank(10));
-    Fs::mkfs(&mut d, 1).unwrap(); // data sectors 2..10: eight of them
-    let mut fs = Fs::mount(&mut d).unwrap();
-    fs.write("x", &vec![1; 8 * 512]).unwrap();
-    assert_eq!(fs.free_sectors(), 0);
-    fs.write("x", &vec![2; 8 * 512]).unwrap();
-    assert_eq!(fs.read("x").unwrap(), vec![2; 8 * 512]);
-}
-
-#[test]
-fn errors_leave_the_disk_alone() {
-    let mut d = Mem(blank(8)); // directory 1, so six data sectors
-    Fs::mkfs(&mut d, 1).unwrap();
-    let mut fs = Fs::mount(&mut d).unwrap();
-    fs.write("keep", &[9; 600]).unwrap();
-    let before = {
-        drop(fs);
-        d.0.clone()
-    };
-    let mut fs = Fs::mount(&mut d).unwrap();
-    assert_eq!(fs.write("big", &vec![0; 5 * 512]), Err(FsError::Full));
-    assert_eq!(fs.write("9x", b"x"), Err(FsError::BadName("9x".into())));
-    assert_eq!(fs.remove("nope"), Err(FsError::NotFound("nope".into())));
-    assert_eq!(fs.read("nope"), Err(FsError::NotFound("nope".into())));
-    // a replacement that does not fit keeps the old file
-    assert_eq!(fs.write("keep", &vec![0; 7 * 512]), Err(FsError::Full));
-    drop(fs);
-    assert_eq!(d.0, before);
-}
-
-#[test]
-fn the_directory_fills_up() {
-    let mut d = Mem(blank(64));
-    Fs::mkfs(&mut d, 1).unwrap();
-    let mut fs = Fs::mount(&mut d).unwrap();
-    for i in 0..16 {
-        fs.write(&format!("f{i}"), b"").unwrap();
+    if guest.disk != d.0 {
+        let first = guest.disk.iter().zip(&d.0).position(|(a, b)| a != b).unwrap();
+        panic!(
+            "the disks differ, first at byte {first} (sector {}, offset {}): guest {:#04x}, host {:#04x}\n{}",
+            first / 512,
+            first % 512,
+            guest.disk[first],
+            d.0[first],
+            guest.out
+        );
     }
-    assert_eq!(fs.write("one_more", b""), Err(FsError::DirFull));
-    fs.write("f3", b"replaced").unwrap(); // replacing needs no new entry
-    fs.remove("f7").unwrap();
-    fs.write("one_more", b"fits now").unwrap();
-    assert_eq!(fs.files().count(), 16);
+    let said = replies(&guest.out, &typed);
+    let said = said.strip_prefix("ok\nok\n").unwrap_or_else(|| panic!("{said}"));
+    let (said, check) = said.rsplit_once('\n').map(|(a, _)| a).unwrap_or("").rsplit_once('\n').map_or(("", said), |(a, b)| (a, b));
+    assert!(check.ends_with("no problems"), "fsck found something wrong with the disk the guest built: {}", guest.out);
+    if said.is_empty() { String::new() } else { format!("{said}\n") }
 }
 
-#[test]
-fn mount_rejects_what_it_should() {
-    assert_eq!(Fs::mount(&mut Mem(blank(8))).err(), Some(FsError::NoFs));
-    assert_eq!(Fs::mount(&mut Mem(vec![])).err(), Some(FsError::NoFs));
-    assert!(matches!(Fs::mkfs(&mut Mem(blank(8)), 0), Err(FsError::BadSize(_))));
-    assert!(matches!(Fs::mkfs(&mut Mem(blank(8)), 5), Err(FsError::BadSize(_))));
-    assert!(matches!(Fs::mkfs(&mut Mem(blank(3)), 2), Err(FsError::BadSize(_))), "no room for a file");
-    assert!(Fs::mkfs(&mut Mem(blank(4)), 2).is_ok());
-
-    let good = formatted(16, 2);
-    let damaged = |edit: &dyn Fn(&mut Vec<u8>)| {
-        let mut d = good.clone();
-        edit(&mut d);
-        matches!(Fs::mount(&mut Mem(d)), Err(FsError::Damaged(_)))
-    };
-    assert!(damaged(&|d| d[16] = 0), "directory of 0 sectors");
-    assert!(damaged(&|d| d[16] = 5), "directory of 5 sectors");
-    assert!(damaged(&|d| d[24] = 9), "data does not follow the directory");
-    assert!(damaged(&|d| d[8] = 99), "claims more sectors than the disk has");
-    assert!(damaged(&|d| d[8] = 2), "claims fewer than the metadata needs");
-    let mut wrong_version = good.clone();
-    wrong_version[7] = 2;
-    assert_eq!(Fs::mount(&mut Mem(wrong_version)).err(), Some(FsError::NoFs));
-}
-
-#[test]
-fn check_finds_a_broken_directory() {
-    let mut d = Mem(formatted(32, 1));
-    let mut fs = Fs::mount(&mut d).unwrap();
-    fs.write("a", &[1; 1024]).unwrap();
-    fs.write("b", &[2; 512]).unwrap();
-    drop(fs);
-    // entries are at 512 (a) and 544 (b): make b start inside a, then past the end of the disk
-    d.0[544 + 16] = 3;
-    let fs = Fs::mount(&mut d).unwrap();
-    assert_eq!(fs.check(), ["'a' and 'b' overlap"]);
-    drop(fs);
-    d.0[544 + 16] = 40;
-    let fs = Fs::mount(&mut d).unwrap();
-    assert_eq!(fs.check(), ["'b' (sectors 40..41) is outside the data area"]);
-    drop(fs);
-    d.0[544 + 16] = 0;
-    let fs = Fs::mount(&mut d).unwrap();
-    assert!(fs.check()[0].contains("outside the data area"), "metadata sectors are not file space");
-    drop(fs);
-    d.0[544..544 + 16].copy_from_slice(b"a\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
-    d.0[544 + 16] = 4;
-    let fs = Fs::mount(&mut d).unwrap();
-    assert_eq!(fs.check(), ["'a' appears twice"]);
-}
-
-// ---------------------------------------------------------------- the guest, through the monitor
+// ---------------------------------------------------------------- mkfs and mount
 
 #[test]
 fn the_monitor_says_when_there_is_no_file_system() {
-    for cmd in ["ls", "cat x", "rm x", "save x 1000 4"] {
-        let s = monitor(&format!("{cmd}\n"), blank(8));
-        assert!(s.out.contains("no file system on this disk (try mkfs)"), "{cmd}: {}", s.out);
-        assert_eq!(s.disk, blank(8), "{cmd} wrote to the disk");
-    }
-    // damaged: the status says so rather than "no file system"
-    let mut d = formatted(8, 1);
-    d[16] = 9;
-    let s = monitor("ls\n", d);
-    assert!(s.out.contains("the file system is damaged"), "{}", s.out);
+    let s = monitor("ls\ncat x\nmkdir d\nsave x 100 4\npwd\ncd d\n", blank(64));
+    assert_eq!(s.out.matches("no file system on this disk (try mkfs)").count(), 6, "{}", s.out);
+    assert_eq!(s.disk, blank(64), "nothing was written");
+    let s = monitor("ls\n", Vec::new());
+    assert!(s.out.contains("no disk, or the host could not read or write the image"), "{}", s.out);
+}
+
+#[test]
+fn a_version_1_disk_is_recognised_and_left_alone() {
+    let mut d = blank(64);
+    d[..8].copy_from_slice(b"VCFS\0\0\0\x01");
+    let s = monitor("ls\nsave x 100 4\nmkdir d\n", d.clone());
+    assert_eq!(s.out.matches("old version 1 file system").count(), 3, "{}", s.out);
+    assert_eq!(s.disk, d);
 }
 
 #[test]
 fn mkfs_in_the_monitor_matches_the_host() {
-    for (sectors, dir) in [(8, 1), (64, 2), (200, 4)] {
-        let s = monitor(&format!("mkfs {dir}\n"), blank(sectors));
-        assert!(s.out.contains("ok\n"), "{}", s.out);
-        assert_eq!(s.disk, formatted(sectors, dir as u64), "{sectors} sectors, {dir} directory sectors");
+    // one FAT sector or several, and a size that is not a multiple of 128
+    for sectors in [8, 64, 300, 1000, 4097] {
+        let s = monitor("mkfs\n", blank(sectors));
+        assert!(s.out.contains("> mkfs\nok\n"), "{sectors}: {}", s.out);
+        assert_eq!(s.disk, formatted(sectors), "{sectors} sectors");
     }
-    // the default is two directory sectors, and a leftover file system is wiped
-    let mut old = Mem(formatted(32, 4));
-    Fs::mount(&mut old).unwrap().write("x", b"data").unwrap();
-    let s = monitor("mkfs\nls\n", old.0);
-    assert_eq!(&s.disk[..3 * 512], &formatted(32, 2)[..3 * 512]);
-    assert!(s.out.contains("> ls\n29 sectors free\n"), "the old file is gone: {}", s.out);
-    for bad in ["mkfs 0", "mkfs 5", "mkfs zz"] {
-        let s = monitor(&format!("{bad}\n"), blank(8));
-        assert_eq!(s.disk, blank(8), "{bad} must not write");
-        assert!(s.out.contains("bad size") || s.out.contains("not a number"), "{bad}: {}", s.out);
-    }
-    let s = monitor("mkfs 4\n", blank(5));
-    assert!(s.out.contains("bad size"), "a disk with no room for a file: {}", s.out);
 }
 
 #[test]
-fn ls_and_cat_read_what_the_host_wrote() {
-    let mut d = Mem(blank(64));
-    Fs::mkfs(&mut d, 2).unwrap();
-    let mut fs = Fs::mount(&mut d).unwrap();
-    fs.write("notes.txt", b"line one\nline two\n").unwrap();
-    fs.write("no_newline", b"abc").unwrap();
-    fs.write("bin", &[b'a', 0, 7, 200, b'z', 10]).unwrap();
-    fs.write("empty", b"").unwrap();
-    fs.write("long", &vec![b'x'; 1500]).unwrap();
-    drop(fs);
-    let s = monitor("ls\ncat notes.txt\ncat no_newline\ncat bin\ncat empty\ncat long\n", d.0);
-    let o = &s.out;
-    // names are padded to 16 columns; an empty file's sector is just the first data sector
-    assert!(o.contains("notes.txt       18 bytes  sector 3\n"), "{o}");
-    assert!(o.contains("no_newline      3 bytes  sector 4\n"), "{o}");
-    assert!(o.contains("bin             6 bytes  sector 5\n"), "{o}");
-    assert!(o.contains("empty           0 bytes  sector 3\n"), "{o}");
-    assert!(o.contains("long            1500 bytes  sector 6\n"), "{o}");
-    assert!(o.contains("> cat notes.txt\nline one\nline two\n> "), "{o}");
-    assert!(o.contains("> cat no_newline\nabc\n> "), "a newline is added when the file lacks one: {o}");
-    assert!(o.contains("> cat bin\na...z\n> "), "unprintable bytes are dots, a final newline is not doubled: {o}");
-    assert!(o.contains("> cat empty\n> "), "an empty file prints nothing: {o}");
-    assert!(o.contains(&format!("> cat long\n{}\n> ", "x".repeat(1500))), "a file longer than a sector");
-    assert!(o.contains("55 sectors free\n"), "64 - 3 metadata - 1 - 1 - 1 - 0 - 3 file sectors: {o}");
+fn mkfs_writes_only_the_structure_and_refuses_a_disk_that_is_too_small() {
+    let s = monitor("mkfs\n", vec![0xAA; 64 * 512]);
+    let mut d = Mem(vec![0xAA; 64 * 512]);
+    Fs::mkfs(&mut d).unwrap();
+    assert_eq!(s.disk, d.0, "the data area keeps its old bytes, as on the host");
+    let s = monitor("mkfs\n", blank(2));
+    assert!(s.out.contains("the disk is too small to format"), "{}", s.out);
+    assert_eq!(s.disk, blank(2));
+}
+
+// ---------------------------------------------------------------- looking
+
+#[test]
+fn ls_cat_cd_and_pwd_read_what_the_host_wrote() {
+    let mut d = Mem(blank(256));
+    Fs::mkfs(&mut d).unwrap();
+    {
+        let mut fs = Fs::mount(&mut d).unwrap();
+        fs.set_time(T);
+        let r = fs.root();
+        fs.write("hello", r, b"hi there\n").unwrap();
+        fs.mkdir("docs", r).unwrap();
+        fs.write("docs/notes", r, b"no newline at the end").unwrap();
+        fs.write_as("tool", r, b"\x01\x02", F_EXEC).unwrap();
+        fs.write("locked", r, b"x").unwrap();
+        fs.chmod("locked", r, F_RO, 0).unwrap();
+        fs.write("empty", r, b"").unwrap();
+    }
+    let input = "ls\nls -l\nls docs\nls -l /docs\ncat hello\ncat /docs/notes\ncat empty\ncd docs\npwd\nls\ncat notes\ncd ..\npwd\ncd docs\ncd\npwd\nls -l hello\n";
+    let s = monitor(input, d.0.clone());
+    let got = replies(&s.out, input);
+    let when = format_time(T);
+    let want = format!(
+        "hello\ndocs/\ntool\nlocked\nempty\n\
+         --- {:>10} {when} hello\n\
+         d--          - {when} docs/\n\
+         -x- {:>10} {when} tool\n\
+         --r {:>10} {when} locked\n\
+         --- {:>10} {when} empty\n\
+         notes\n\
+         --- {:>10} {when} notes\n\
+         hi there\n\
+         no newline at the end\n\
+         /docs\n\
+         notes\n\
+         no newline at the end\n\
+         /\n\
+         /\n\
+         --- {:>10} {when} hello\n",
+        9, 2, 1, 0, 21, 9
+    );
+    assert_eq!(got, want);
+    assert_eq!(s.disk, d.0, "looking changes nothing");
 }
 
 #[test]
-fn save_in_the_monitor_is_read_by_the_host() {
-    let s = monitor("save mon 100 2a0\nsave tiny 100 1\n", formatted(32, 1));
-    assert_eq!(s.out.matches("ok\n").count(), 2, "{}", s.out);
-    let mut d = Mem(s.disk);
-    let mut fs = Fs::mount(&mut d).unwrap();
-    assert_eq!(fs.read("mon").unwrap(), code(0x2a0));
-    assert_eq!(fs.read("tiny").unwrap(), code(1));
-    assert!(fs.check().is_empty());
+fn ls_dates_agree_with_the_host_over_the_calendar() {
+    let times: [u64; 11] = [
+        1,
+        86_399,
+        951_782_400,   // 2000-02-29
+        1_078_012_800, // 2004-02-29
+        1_709_164_800, // 2024-02-29
+        1_709_251_199,
+        1_700_000_000,
+        4_102_444_800, // 2100-01-01
+        4_107_542_400, // 2100-03-01
+        32_503_680_000,
+        253_402_300_799, // 9999-12-31 23:59:59
+    ];
+    for t in times {
+        let input = format!("clock #{t}\nmkfs\nsave f 100 #3\nls -l\n");
+        let s = monitor(&input, blank(64));
+        let got = replies(&s.out, &input);
+        assert_eq!(got, format!("ok\nok\nok\n--- {:>10} {} f\n", 3, format_time(t)), "{t}");
+    }
 }
+
+// ---------------------------------------------------------------- changing: the same disk as the host
+
+#[test]
+fn files_and_directories_build_the_same_disk() {
+    let c = code(2000);
+    let said = agree(
+        256,
+        "save big 100 #1300\nsave small 100 #5\nsave empty 100 0\nmkdir a\nmkdir a/b\nsave a/b/deep 100 #700\n\
+         cd a\nsave here 100 #1\nsave b/more 100 #512\nmkdir ../c\nsave ../c/x 100 #513\ncd /\nsave ./a/../a/./b/../up 100 #20\n",
+        |fs| {
+            let r = fs.root();
+            fs.write("big", r, &c[..1300]).unwrap();
+            fs.write("small", r, &c[..5]).unwrap();
+            fs.write("empty", r, b"").unwrap();
+            fs.mkdir("a", r).unwrap();
+            fs.mkdir("a/b", r).unwrap();
+            fs.write("a/b/deep", r, &c[..700]).unwrap();
+            let a = fs.chdir("a", r).unwrap();
+            fs.write("here", a, &c[..1]).unwrap();
+            fs.write("b/more", a, &c[..512]).unwrap();
+            fs.mkdir("../c", a).unwrap();
+            fs.write("../c/x", a, &c[..513]).unwrap();
+            fs.write("./a/../a/./b/../up", r, &c[..20]).unwrap();
+        },
+    );
+    assert_eq!(said, "ok\n".repeat(11));
+}
+
+#[test]
+fn replacing_a_file_keeps_its_created_time_and_flags_and_frees_the_old_sectors() {
+    let c = code(2000);
+    let said = agree(
+        64,
+        "save f 100 #1500\nchmod f +x\nclock #1700001000\nsave f 100 #10\nsave g 100 #600\nsave f 100 #1100\nclock #1700000000\n",
+        |fs| {
+            let r = fs.root();
+            fs.write("f", r, &c[..1500]).unwrap();
+            fs.chmod("f", r, F_EXEC, 0).unwrap();
+            fs.set_time(1_700_001_000);
+            fs.write("f", r, &c[..10]).unwrap();
+            fs.write("g", r, &c[..600]).unwrap();
+            fs.write("f", r, &c[..1100]).unwrap();
+            fs.set_time(T);
+        },
+    );
+    assert_eq!(said, "ok\n".repeat(7));
+}
+
+#[test]
+fn the_directory_grows_one_sector_at_a_time() {
+    // 8 entries fit in a sector and one of them is "..", so the 8th file needs a second sector
+    let c = code(100);
+    let mut input = String::new();
+    for i in 0..20 {
+        input += &format!("save f{i} 100 #{}\n", 10 + i);
+    }
+    agree(128, &input, |fs| {
+        let r = fs.root();
+        for i in 0..20 {
+            fs.write(&format!("f{i}"), r, &c[..10 + i]).unwrap();
+        }
+    });
+    // growing happens in subdirectories too, and a hole left by rm is reused before the directory grows
+    let mut input = String::from("mkdir d\ncd d\n");
+    for i in 0..10 {
+        input += &format!("save f{i} 100 #{}\n", 1 + i);
+    }
+    input += "rm f2\nrm f9\nsave n1 100 #5\nsave n2 100 #6\nsave n3 100 #7\ncd /\nmkdir d/sub\n";
+    agree(128, &input, |fs| {
+        let r = fs.root();
+        fs.mkdir("d", r).unwrap();
+        let d = fs.chdir("d", r).unwrap();
+        for i in 0..10 {
+            fs.write(&format!("f{i}"), d, &c[..1 + i]).unwrap();
+        }
+        fs.remove("f2", d).unwrap();
+        fs.remove("f9", d).unwrap();
+        fs.write("n1", d, &c[..5]).unwrap();
+        fs.write("n2", d, &c[..6]).unwrap();
+        fs.write("n3", d, &c[..7]).unwrap();
+        fs.mkdir("d/sub", r).unwrap();
+    });
+}
+
+#[test]
+fn append_extends_files_the_same_way_on_both_sides() {
+    let c = code(3000);
+    let said = agree(
+        128,
+        "save a 100 #10\nappend a 100 #10\n\
+         save b 100 #512\nappend b 200 #1\n\
+         save c 100 #0\nappend c 100 #700\nappend c 100 #400\n\
+         save d 100 #1000\nappend d 100 #24\nappend d 100 #1500\n\
+         mkdir e\nappend e/../a 100 #3\n",
+        |fs| {
+            let r = fs.root();
+            fs.write("a", r, &c[..10]).unwrap();
+            fs.append("a", r, &c[..10]).unwrap();
+            fs.write("b", r, &c[..512]).unwrap();
+            fs.append("b", r, &monitor_image()[0x100..0x101]).unwrap();
+            fs.write("c", r, b"").unwrap();
+            fs.append("c", r, &c[..700]).unwrap();
+            fs.append("c", r, &c[..400]).unwrap();
+            fs.write("d", r, &c[..1000]).unwrap();
+            fs.append("d", r, &c[..24]).unwrap();
+            fs.append("d", r, &c[..1500]).unwrap();
+            fs.mkdir("e", r).unwrap();
+            fs.append("e/../a", r, &c[..3]).unwrap();
+        },
+    );
+    assert_eq!(said, "ok\n".repeat(12));
+}
+
+#[test]
+fn rm_rmdir_mv_and_chmod_build_the_same_disk() {
+    let c = code(1500);
+    let said = agree(
+        128,
+        "save a 100 #700\nsave b 100 #30\nmkdir d\nmkdir d/e\nsave d/e/f 100 #1200\n\
+         mv a a2\nmv b d\nmv d/b d/e/\nmv d/e/b ../d/e/b3\nmv d/e /\nmv /e d/e2\nmv a2 d/e2/f2\n\
+         chmod d/e2/f2 +x\nchmod d/e2/f2 +w\nchmod d/e2/f -w\nchmod d/e2/f +x\nchmod d/e2/f -x\n\
+         rm d/e2/f2\nrm d/e2/b3\nmkdir g\nrmdir g\nmv d/e2 g\nmv g/f /\n",
+        |fs| {
+            let r = fs.root();
+            fs.write("a", r, &c[..700]).unwrap();
+            fs.write("b", r, &c[..30]).unwrap();
+            fs.mkdir("d", r).unwrap();
+            fs.mkdir("d/e", r).unwrap();
+            fs.write("d/e/f", r, &c[..1200]).unwrap();
+            fs.rename("a", "a2", r).unwrap();
+            fs.rename("b", "d", r).unwrap();
+            fs.rename("d/b", "d/e/", r).unwrap();
+            fs.rename("d/e/b", "../d/e/b3", r).unwrap();
+            fs.rename("d/e", "/", r).unwrap();
+            fs.rename("/e", "d/e2", r).unwrap();
+            fs.rename("a2", "d/e2/f2", r).unwrap();
+            fs.chmod("d/e2/f2", r, F_EXEC, 0).unwrap();
+            fs.chmod("d/e2/f2", r, 0, F_RO).unwrap();
+            fs.chmod("d/e2/f", r, F_RO, 0).unwrap();
+            fs.chmod("d/e2/f", r, F_EXEC, 0).unwrap();
+            fs.chmod("d/e2/f", r, 0, F_EXEC).unwrap();
+            fs.remove("d/e2/f2", r).unwrap();
+            fs.remove("d/e2/b3", r).unwrap();
+            fs.mkdir("g", r).unwrap();
+            fs.rmdir("g", r).unwrap();
+            fs.rename("d/e2", "g", r).unwrap();
+            fs.rename("g/f", "/", r).unwrap();
+        },
+    );
+    assert_eq!(said, "ok\n".repeat(23));
+}
+
+#[test]
+fn moves_into_full_directories_and_between_deep_ones() {
+    let c = code(100);
+    let mut input = String::from("mkdir src\nmkdir dst\nmkdir src/deep\nmkdir src/deep/er\nsave src/deep/er/f 100 #50\n");
+    for i in 0..7 {
+        input += &format!("save dst/x{i} 100 #{}\n", i + 1);
+    }
+    // dst has 7 files + .. : full. The next entry grows it.
+    input += "mv src/deep dst\nmv dst/deep/er/f dst/x0f\ncd dst/deep/er\nmv ../.. /top\ncd /top/deep/er\npwd\nmv /top/deep/er /top/er2\ncd /top/er2\npwd\n";
+    let said = agree(128, &input, |fs| {
+        let r = fs.root();
+        fs.mkdir("src", r).unwrap();
+        fs.mkdir("dst", r).unwrap();
+        fs.mkdir("src/deep", r).unwrap();
+        fs.mkdir("src/deep/er", r).unwrap();
+        fs.write("src/deep/er/f", r, &c[..50]).unwrap();
+        for i in 0..7 {
+            fs.write(&format!("dst/x{i}"), r, &c[..i + 1]).unwrap();
+        }
+        fs.rename("src/deep", "dst", r).unwrap();
+        fs.rename("dst/deep/er/f", "dst/x0f", r).unwrap();
+        let er = fs.chdir("dst/deep/er", r).unwrap();
+        fs.rename("../..", "/top", er).unwrap();
+        fs.rename("/top/deep/er", "/top/er2", r).unwrap();
+    });
+    assert_eq!(said.lines().filter(|l| *l != "ok").collect::<Vec<_>>(), ["/top/deep/er", "/top/er2"]);
+}
+
+// ---------------------------------------------------------------- mistakes: same words, same disk
 
 #[test]
 fn the_monitor_reports_every_error_and_changes_nothing() {
-    let mut d = Mem(blank(8));
-    Fs::mkfs(&mut d, 1).unwrap(); // six data sectors
-    Fs::mount(&mut d).unwrap().write("keep", &[7; 600]).unwrap();
-    let start = d.0.clone();
-    let cases = [
-        ("cat nope", "no such file"),
-        ("rm nope", "no such file"),
-        ("cat", "missing argument"),
-        ("rm", "missing argument"),
-        ("save", "missing argument"),
-        ("save x 100", "missing argument"),
-        ("save 9x 100 4", "bad file name"),
-        ("save -x 100 4", "bad file name"),
-        ("save abcdefghijklmnop 100 4", "bad file name"),
-        ("save x zz 4", "not a number"),
-        ("save big 100 1400", "the disk is full"), // ten sectors; only four are free
-        ("save keep 100 f00", "the disk is full"),  // eight; replacing frees keep's two, six in all
+    let mut d = Mem(blank(64));
+    Fs::mkfs(&mut d).unwrap();
+    {
+        let mut fs = Fs::mount(&mut d).unwrap();
+        fs.set_time(T);
+        let r = fs.root();
+        fs.write("f", r, b"data").unwrap();
+        fs.write("locked", r, b"x").unwrap();
+        fs.chmod("locked", r, F_RO, 0).unwrap();
+        fs.mkdir("d", r).unwrap();
+        fs.mkdir("d/sub", r).unwrap();
+        fs.write("d/x", r, b"y").unwrap();
+    }
+    let cases: &[(&str, &str)] = &[
+        ("cat nothing", "no such file or directory"),
+        ("cat nothing/x", "no such file or directory"),
+        ("cat f/x", "not a directory"),
+        ("cat d", "that is a directory"),
+        ("cat /", "that is a directory"),
+        ("ls f/x", "not a directory"),
+        ("ls nothing", "no such file or directory"),
+        ("cd f", "not a directory"),
+        ("cd nothing", "no such file or directory"),
+        ("rm nothing", "no such file or directory"),
+        ("rm d", "that is a directory"),
+        ("rm locked", "read-only"),
+        ("rm /", "that is a directory"),
+        ("rmdir f", "not a directory"),
+        ("rmdir d", "the directory is not empty"),
+        ("rmdir nothing", "no such file or directory"),
+        ("rmdir /", "bad path"),
+        ("mkdir f", "that name is already taken"),
+        ("mkdir d", "that name is already taken"),
+        ("mkdir nothing/x", "no such file or directory"),
+        ("mkdir f/x", "not a directory"),
+        ("mkdir 9x", "bad name"),
+        ("mkdir .", "bad path"),
+        ("mkdir ..", "bad path"),
+        ("mkdir /", "bad path"),
+        ("save d 100 #3", "that is a directory"),
+        ("save locked 100 #3", "read-only"),
+        ("save 9x 100 #3", "bad name"),
+        ("save d/sub/../.. 100 #3", "bad path"),
+        ("save nothing/x 100 #3", "no such file or directory"),
+        ("save f/x 100 #3", "not a directory"),
+        ("append nothing 100 #3", "no such file or directory"),
+        ("append d 100 #3", "that is a directory"),
+        ("append locked 100 #3", "read-only"),
+        ("mv nothing x", "no such file or directory"),
+        ("mv f f", "ok"),
+        ("mv f d/x", "that name is already taken"),
+        ("mv f locked", "that name is already taken"),
+        ("mv d d/sub", "a directory cannot move into itself"),
+        ("mv d d/sub/new", "a directory cannot move into itself"),
+        ("mv f 9x", "bad name"),
+        ("mv f nothing/x", "no such file or directory"),
+        ("mv / x", "bad path"),
+        ("chmod nothing +x", "no such file or directory"),
+        ("chmod d +x", "that is a directory"),
+        ("chmod / +x", "that is a directory"),
+        ("chmod f +z", "chmod PATH"),
+        ("run d", "that is a directory"),
+        ("run f", "not executable"),
+        ("run locked", "not executable"),
     ];
     for (cmd, want) in cases {
-        let s = monitor(&format!("{cmd}\n"), start.clone());
-        assert!(s.out.contains(want), "{cmd}: {}", s.out);
-        assert_eq!(s.disk, start, "{cmd} changed the disk");
-    }
-    // 0x600 bytes is three sectors, which fits once keep's own two are free
-    let s = monitor("save keep 100 600\ncat keep\n", start.clone());
-    assert!(s.out.contains("ok\n"), "{}", s.out);
-    let mut fs = Fs::mount(&mut Mem(s.disk)).unwrap().read("keep").unwrap();
-    fs.truncate(8);
-    assert_eq!(fs, code(8));
-}
-
-#[test]
-fn a_full_directory_is_reported() {
-    let mut script = String::new();
-    for i in 0..16 {
-        script += &format!("save f{i} 100 0\n");
-    }
-    script += "save f16 100 0\nsave f3 100 4\nrm f7\nsave f16 100 4\nls\n";
-    let s = monitor(&script, formatted(32, 1));
-    assert_eq!(s.out.matches("the directory is full").count(), 1, "{}", s.out);
-    assert!(s.out.contains("f16             4 bytes"), "it fits once f7 is gone: {}", s.out);
-    assert!(Fs::mount(&mut Mem(s.disk)).unwrap().check().is_empty());
-}
-
-#[test]
-fn guest_and_host_agree_on_which_names_are_valid() {
-    let names = [
-        "a", "_", "Z9", "a.b-c_d", "9a", "-a", ".a", "abcdefghijklmno", "abcdefghijklmnop", "a/b", "a:b", "a@b",
-        "a[b", "a`b", "a{b", "a~b", "a!b", "_9", "A", "z", "a0", "a9", "a/", "a:", "a.", "a-", "a_", "a,b",
-    ];
-    for name in names {
-        let s = monitor(&format!("save {name} 100 1\n"), formatted(8, 1));
-        let saved = Fs::mount(&mut Mem(s.disk)).unwrap().find(name).is_some();
-        assert_eq!(saved, valid_name(name), "{name}: {}", s.out);
-        assert_eq!(s.out.contains("bad file name"), !valid_name(name), "{name}: {}", s.out);
-    }
-}
-
-/// One operation on a file system.
-enum Op {
-    Put(&'static str, usize),
-    Rm(&'static str),
-}
-
-#[test]
-fn the_guest_and_the_host_build_identical_disks() {
-    use Op::*;
-    let ops = [
-        Put("alpha", 0),
-        Put("beta", 1),
-        Put("gamma", 511),
-        Put("delta", 512),
-        Put("epsilon", 513),
-        Put("zeta", 1500),
-        Rm("gamma"),
-        Put("eta", 100),
-        Put("theta", 2000),
-        Rm("beta"),
-        Put("eta", 1100),
-        Rm("alpha"),
-        Put("iota", 0),
-        Put("alpha", 600),
-        Put("delta", 1),
-        Rm("zeta"),
-        Put("kappa", 1800),
-    ];
-    let sectors = 40;
-    let mut host = Mem(blank(sectors));
-    Fs::mkfs(&mut host, 2).unwrap();
-    let mut script = String::from("mkfs 2\n");
-    let mut fs = Fs::mount(&mut host).unwrap();
-    for op in &ops {
-        match op {
-            Put(name, size) => {
-                fs.write(name, &code(*size)).unwrap();
-                script += &format!("save {name} 100 {size:x}\n");
-            }
-            Rm(name) => {
-                fs.remove(name).unwrap();
-                script += &format!("rm {name}\n");
-            }
+        let s = monitor(&format!("{START}{cmd}\n"), d.0.clone());
+        let got = replies(&s.out, &format!("{START}{cmd}\n"));
+        if *want == "ok" {
+            assert_eq!(got, "ok\nok\n", "{cmd}");
+        } else {
+            assert!(got.starts_with("ok\n") && got[3..].contains(want), "'{cmd}' should say '{want}': {got}");
+        }
+        if *want != "ok" {
+            assert_eq!(s.disk, d.0, "'{cmd}' changed the disk");
         }
     }
-    drop(fs);
-    let s = monitor(&script, blank(sectors));
-    assert!(!s.out.contains("full") && !s.out.contains("bad") && !s.out.contains("no such"), "{}", s.out);
-    assert_eq!(s.disk, host.0, "the disk images differ");
-    let fs = Fs::mount(&mut host).unwrap();
-    assert!(fs.check().is_empty());
-    assert_eq!(fs.files().count(), 7, "{:?}", fs.files().collect::<Vec<_>>());
 }
+
+#[test]
+fn the_guest_and_the_host_say_the_same_about_names_and_paths() {
+    let long31 = "a".repeat(31);
+    let long32 = "a".repeat(32);
+    let names = [
+        "a", "_", "hello", "a.b-c_d", "A9", "_9", "9a", "-a", ".a", "a:b", "a@b", "a[b", "a`b", "a{b", &long31, &long32, "Zz",
+        "z.", "a..b", "~", "a~", "a\u{e9}",
+    ];
+    for name in names {
+        let s = monitor(&format!("mkfs\nsave {name} 100 #3\n"), blank(64));
+        let ok = s.out.matches("ok\n").count() == 2;
+        assert_eq!(ok, valid_name(name), "{name}: {}", s.out);
+        let bad = s.out.contains("bad name");
+        assert_eq!(bad, !valid_name(name), "{name}: {}", s.out);
+    }
+}
+
+// ---------------------------------------------------------------- the disk fills up
 
 #[test]
 fn the_guest_and_the_host_agree_when_the_disk_fills_up() {
-    // the same sequence on a small disk: both must fail on the same operations and leave the same bytes
-    let sizes = [700usize, 1300, 600, 1500, 200, 900, 2100, 300];
-    let sectors = 12; // directory 1 -> ten data sectors
+    // 64 sectors: 1 superblock, 1 FAT, 1 root, 61 for data. Files of 1000 bytes take 2 sectors.
+    let sectors = 64;
+    let c = code(2500);
+    let mut input = String::new();
     let mut host = Mem(blank(sectors));
-    Fs::mkfs(&mut host, 1).unwrap();
-    let mut fs = Fs::mount(&mut host).unwrap();
-    let mut script = String::from("mkfs 1\n");
+    Fs::mkfs(&mut host).unwrap();
     let mut full = 0;
-    for (i, size) in sizes.iter().enumerate() {
-        let name = format!("f{}", i % 5); // names repeat, so some are replacements
-        if fs.write(&name, &code(*size)) == Err(FsError::Full) {
-            full += 1;
+    {
+        let mut fs = Fs::mount(&mut host).unwrap();
+        fs.set_time(T);
+        let r = fs.root();
+        fs.mkdir("d", r).unwrap();
+        input += "mkdir d\n";
+        for i in 0..40 {
+            let size = [1000, 512, 2500, 1, 0][i % 5];
+            let name = format!("d/f{i}");
+            input += &format!("save {name} 100 #{size}\n");
+            if fs.write(&name, r, &c[..size]) == Err(FsError::Full) {
+                full += 1;
+            }
         }
-        script += &format!("save {name} 100 {size:x}\n");
+        // replacing needs room for both copies, so a big replacement can fail where a small one fits
+        for (i, size) in [2500, 2500, 10, 2500].into_iter().enumerate() {
+            input += &format!("save d/f{} 100 #{size}\n", i * 5);
+            if fs.write(&format!("d/f{}", i * 5), r, &c[..size]) == Err(FsError::Full) {
+                full += 1;
+            }
+        }
+        for i in 0..4 {
+            input += &format!("append d/f{i} 100 #2000\n");
+            if fs.append(&format!("d/f{i}"), r, &c[..2000]) == Err(FsError::Full) {
+                full += 1;
+            }
+        }
+        input += "mkdir e\nmkdir e/x\n";
+        for p in ["e", "e/x"] {
+            if fs.mkdir(p, r) == Err(FsError::Full) {
+                full += 1;
+            }
+        }
     }
-    drop(fs);
-    assert!(full > 0, "the scenario should run out of room");
-    let s = monitor(&script, blank(sectors));
+    assert!(full > 5, "the scenario should run out of room ({full})");
+    let typed = format!("{START}mkfs\n{input}");
+    let s = monitor(&typed, blank(sectors));
     assert_eq!(s.out.matches("the disk is full").count(), full, "{}", s.out);
     assert_eq!(s.disk, host.0);
 }
 
+// ---------------------------------------------------------------- the working directory
+
 #[test]
-fn run_takes_a_file_name_or_a_sector() {
+fn a_working_directory_that_has_gone_is_noticed() {
+    let input = "mkfs\nmkdir a\nmkdir a/b\ncd a/b\npwd\nrmdir /a/b\npwd\nls\ncd a\npwd\nmv /a /z\npwd\ncd /\nmv z a\ncd a\nmkdir q\nmv q /\npwd\ncd q\npwd\n";
+    let s = monitor(input, blank(64));
+    let got = replies(&s.out, input);
+    assert_eq!(
+        got,
+        "ok\nok\nok\n/a/b\nok\n\
+         the working directory is gone; back at /\n/\n\
+         a/\n\
+         /a\n\
+         ok\n\
+         /z\n\
+         ok\n\
+         ok\n\
+         ok\n\
+         /a\n\
+         no such file or directory\n\
+         /a\n",
+        "{}",
+        s.out
+    );
+}
+
+#[test]
+fn mkfs_resets_the_working_directory() {
+    let s = monitor("mkfs\nmkdir a\ncd a\nmkfs\npwd\n", blank(64));
+    assert!(s.out.ends_with("> pwd\n/\n> "), "{}", s.out);
+}
+
+// ---------------------------------------------------------------- run
+
+#[test]
+fn run_takes_an_executable_name_or_a_sector() {
     let hello = assemble_file(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/user_hello.asm")).unwrap();
     let hello = hello.image[(hello.origin - LOAD_ADDR) as usize..].to_vec();
-    let mut d = Mem(blank(32));
-    Fs::mkfs(&mut d, 1).unwrap();
-    let mut fs = Fs::mount(&mut d).unwrap();
-    fs.write("hello", &hello).unwrap(); // sector 2
-    fs.write("abc", &hello).unwrap(); // a name that is also a hex number: the file wins
-    fs.write("_x", &hello).unwrap();
-    drop(fs);
-    let s = monitor("run hello\nrun _x\nrun abc\nrun 2\nrun 0xabc\nrun nothing\nrun\n", d.0.clone());
-    assert_eq!(s.out.matches("hello from the disk!\n").count(), 4, "{}", s.out);
+    let mut d = Mem(blank(64));
+    Fs::mkfs(&mut d).unwrap();
+    {
+        let mut fs = Fs::mount(&mut d).unwrap();
+        let r = fs.root();
+        fs.write_as("hello", r, &hello, F_EXEC).unwrap(); // sector 3
+        fs.write_as("abc", r, &hello, F_EXEC).unwrap(); // a name that is also a hex number: the file wins
+        fs.write_as("_x", r, &hello, F_EXEC).unwrap();
+        fs.mkdir("bin", r).unwrap();
+        fs.write_as("bin/h", r, &hello, F_EXEC).unwrap();
+    }
+    let sec = d.0.chunks(512).position(|s| s.starts_with(&hello[..16])).unwrap();
+    let input = format!("run hello\nrun _x\nrun abc\nrun {sec}\nrun 0xabc\nrun nothing\nrun\ncd bin\nrun h\nrun /hello\nrun ../hello\n");
+    let s = monitor(&input, d.0.clone());
+    assert_eq!(s.out.matches("hello from the disk!\n").count(), 7, "{}", s.out);
     assert!(s.out.contains("disk: those sectors are not on the disk"), "sector 0xabc is off this disk: {}", s.out);
     assert!(s.out.contains("not a number"), "'nothing' is neither a file nor a number: {}", s.out);
     assert!(s.out.contains("missing argument"), "{}", s.out);
@@ -514,8 +660,7 @@ fn run_takes_a_file_name_or_a_sector() {
 }
 
 #[test]
-fn a_saved_program_runs_with_run() {
-    // type a small program into RAM with poke, save it as a file, and run it by name
+fn only_executable_files_run() {
     let prog = {
         let a = assemble(".org 0x8000\nli r1, 'K'\nst8 [r0 + CON_OUT], r1\nli r1, 10\nst8 [r0 + CON_OUT], r1\nret\n").unwrap();
         a.image[(a.origin - LOAD_ADDR) as usize..].to_vec()
@@ -523,115 +668,198 @@ fn a_saved_program_runs_with_run() {
     assert!(prog.len() > 8 && prog.len() <= 16, "{}", prog.len());
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
     let (a, b) = prog.split_at(8); // poke takes at most 14 bytes
-    let s = monitor(
-        &format!("mkfs\npoke 9000 {}\npoke 9008 {}\nsave k 9000 {:x}\nrun k\nls\n", hex(a), hex(b), prog.len()),
-        blank(16),
+    let input = format!(
+        "mkfs\npoke 9000 {}\npoke 9008 {}\nsave k 9000 {:x}\nrun k\nchmod k +x\nrun k\nls -l\nchmod k -x\nrun k\nrm k\nrun k\n",
+        hex(a),
+        hex(b),
+        prog.len()
     );
+    let s = monitor(&input, blank(16));
+    assert!(s.out.contains("> run k\nnot executable (chmod PATH +x first)\n"), "{}", s.out);
     assert!(s.out.contains("> run k\nK\n> "), "{}", s.out);
-    assert!(s.out.contains(&format!("k               {} bytes  sector 3\n", prog.len())), "{}", s.out);
+    assert_eq!(s.out.matches("\nK\n").count(), 1, "{}", s.out);
+    assert!(s.out.contains(&format!(" -x- {:>10} ", prog.len()).trim_start().to_string()), "{}", s.out);
+    assert!(s.out.ends_with("> run k\nnot a number (hex, or #decimal)\n> "), "{}", s.out);
 }
 
-// ---------------------------------------------------------------- the command line
+// ---------------------------------------------------------------- a bigger disk
 
-mod cli {
-    use super::*;
-    use std::path::PathBuf;
-    use std::process::{Command, Output};
+#[test]
+fn a_disk_with_several_fat_sectors_works() {
+    // 40 000 sectors: 313 FAT sectors; files land beyond the first FAT sector's reach (> sector 128)
+    let sectors = 40_000;
+    let c = code(2500);
+    let said = agree(
+        sectors,
+        "save a 100 #2500\nsave b 100 #700\nrm a\nsave c 100 #1500\nmkdir d\nsave d/e 100 #2500\nappend b 100 #900\n",
+        |fs| {
+            let r = fs.root();
+            fs.write("a", r, &c[..2500]).unwrap();
+            fs.write("b", r, &c[..700]).unwrap();
+            fs.remove("a", r).unwrap();
+            fs.write("c", r, &c[..1500]).unwrap();
+            fs.mkdir("d", r).unwrap();
+            fs.write("d/e", r, &c[..2500]).unwrap();
+            fs.append("b", r, &c[..900]).unwrap();
+        },
+    );
+    assert_eq!(said, "ok\n".repeat(7));
+}
 
-    fn vcomp(args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_vcomp")).args(args).current_dir(env!("CARGO_MANIFEST_DIR")).output().unwrap()
-    }
-    fn out(o: &Output) -> String {
-        String::from_utf8_lossy(&o.stdout).to_string()
-    }
-    fn err(o: &Output) -> String {
-        String::from_utf8_lossy(&o.stderr).to_string()
-    }
-    fn tmp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("vcomp-fs-{}-{name}", std::process::id()))
-    }
+// ---------------------------------------------------------------- fsck
 
-    #[test]
-    fn the_whole_cycle() {
-        let img = tmp("cycle.img");
-        let notes = tmp("notes.txt");
-        let back = tmp("back.txt");
-        for p in [&img, &back] {
-            let _ = std::fs::remove_file(p);
+fn fat_at(sector: usize) -> usize {
+    512 + sector * 4
+}
+
+fn put32(d: &mut [u8], at: usize, v: u32) {
+    d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Where the entry called `name` is in the first sector of directory `dir`.
+fn entry(disk: &[u8], dir: usize, name: &str) -> usize {
+    (0..8)
+        .map(|i| dir * 512 + i * 64)
+        .find(|&o| disk[o..o + name.len()] == *name.as_bytes() && disk[o + name.len()] == 0)
+        .unwrap()
+}
+
+/// The guest's `fsck` on `disk`: (the number of problems it found, everything it printed).
+fn guest_fsck(disk: &[u8]) -> (usize, String) {
+    let s = monitor("fsck\n", disk.to_vec());
+    assert_eq!(s.disk, disk, "fsck must not write");
+    let line = s.out.lines().find(|l| l.contains(" directories, ")).unwrap_or_else(|| panic!("{}", s.out));
+    let n = if line.ends_with("no problems") {
+        0
+    } else {
+        line.split(", ").nth(2).unwrap().split(' ').next().unwrap().parse().unwrap()
+    };
+    (n, s.out)
+}
+
+#[test]
+fn fsck_finds_what_the_host_finds() {
+    // a disk with some of everything: files of 0, 1 and 2 sectors, a directory with a file, an empty one
+    let sectors = 256;
+    let c = code(700);
+    let mut d = Mem(blank(sectors));
+    Fs::mkfs(&mut d).unwrap();
+    let mut first = std::collections::HashMap::new();
+    {
+        let mut fs = Fs::mount(&mut d).unwrap();
+        fs.set_time(T);
+        let r = fs.root();
+        fs.write("a", r, &c[..700]).unwrap();
+        fs.write("b", r, &c[..30]).unwrap();
+        fs.write("emp", r, b"").unwrap();
+        fs.mkdir("d", r).unwrap();
+        fs.write("d/x", r, &c[..600]).unwrap();
+        fs.mkdir("e", r).unwrap();
+        for p in ["a", "b", "d", "d/x", "e"] {
+            first.insert(p, fs.stat(p, r).unwrap().first as usize);
         }
-        std::fs::write(&notes, "remember the milk\n").unwrap();
-        let (i, n, b) = (img.to_str().unwrap(), notes.to_str().unwrap(), back.to_str().unwrap());
-
-        let o = vcomp(&["fs", "mkfs", i, "--size", "64K"]);
-        assert!(o.status.success(), "{}", err(&o));
-        assert!(out(&o).contains("128 sectors, 2 directory sector(s) (32 files), 125 free"), "{}", out(&o));
-        assert_eq!(std::fs::metadata(&img).unwrap().len(), 65536);
-
-        assert!(vcomp(&["fs", "put", i, n, "milk.txt"]).status.success());
-        assert!(vcomp(&["fs", "put", i, "examples/user_hello.asm"]).status.success());
-        let ls = out(&vcomp(&["fs", "ls", i]));
-        assert!(ls.contains("milk.txt") && ls.contains("user_hello") && ls.contains("2 file(s), 123 of 128 sectors free"), "{ls}");
-
-        let o = vcomp(&["fs", "get", i, "milk.txt", b]);
-        assert!(o.status.success());
-        assert_eq!(std::fs::read(&back).unwrap(), b"remember the milk\n");
-        assert_eq!(out(&vcomp(&["fs", "get", i, "milk.txt", "-"])), "remember the milk\n");
-        assert!(out(&vcomp(&["fs", "check", i])).starts_with("ok: 2 file(s)"));
-
-        // the monitor, on the same image, sees the files and runs the program
-        let o = Command::new(env!("CARGO_BIN_EXE_vcomp"))
-            .args(["run", "examples/monitor.asm", "--disk", i])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut c| {
-                c.stdin.take().unwrap().write_all(b"ls\ncat milk.txt\nrun user_hello\nrm milk.txt\n")?;
-                c.wait_with_output()
-            })
-            .unwrap();
-        let s = out(&o);
-        assert!(s.contains("milk.txt") && s.contains("remember the milk\n") && s.contains("hello from the disk!\n"), "{s}");
-
-        // ... and a change it made shows up on the host
-        let ls = out(&vcomp(&["fs", "ls", i]));
-        assert!(!ls.contains("milk.txt") && ls.contains("user_hello"), "{ls}");
-        assert!(vcomp(&["fs", "rm", i, "user_hello"]).status.success());
-        assert!(out(&vcomp(&["fs", "ls", i])).contains("0 file(s), 125 of 128 sectors free"));
-        for p in [&img, &notes, &back] {
-            let _ = std::fs::remove_file(p);
-        }
     }
+    let good = d.0.clone();
+        let (n, out) = guest_fsck(&good);
+    assert_eq!(n, 0, "{out}");
+    assert!(out.contains("4 files, 3 directories, no problems"), "{out}");
 
-    #[test]
-    fn mistakes_are_explained() {
-        let img = tmp("err.img");
-        let _ = std::fs::remove_file(&img);
-        let i = img.to_str().unwrap();
-        let o = vcomp(&["fs", "ls", i]);
-        assert!(!o.status.success() && err(&o).contains("no such disk image"), "{}", err(&o));
-        assert!(vcomp(&["fs", "mkfs", i, "--size", "16K"]).status.success());
-        let o = vcomp(&["fs", "mkfs", i, "--size", "32K"]);
-        assert!(err(&o).contains("already exists"), "{}", err(&o));
-        let o = vcomp(&["fs", "get", i, "nope"]);
-        assert!(err(&o).contains("no such file 'nope'"), "{}", err(&o));
-        let o = vcomp(&["fs", "put", i, "Cargo.toml", "9bad"]);
-        assert!(err(&o).contains("bad file name '9bad'"), "{}", err(&o));
-        let o = vcomp(&["fs", "mkfs", i, "--dir", "9"]);
-        assert!(err(&o).contains("1 to 4"), "{}", err(&o));
-        let o = vcomp(&["fs", "frobnicate", i]);
-        assert!(err(&o).contains("unknown fs command"), "{}", err(&o));
-        assert!(!vcomp(&["fs"]).status.success());
-        // a plain assembly program for the wrong address gets a warning but is stored
-        let o = vcomp(&["fs", "put", i, "examples/hello.asm"]);
-        assert!(o.status.success() && err(&o).contains("0x8000"), "{}", err(&o));
-        // check reports a problem with a non-zero exit
-        let mut d = std::fs::read(&img).unwrap();
-        d[512 + 16] = 0; // hello's start sector: now inside the directory
-        std::fs::write(&img, d).unwrap();
-        let o = vcomp(&["fs", "check", i]);
-        assert_eq!(o.status.code(), Some(1), "{}", out(&o));
-        assert!(out(&o).contains("outside the data area"), "{}", out(&o));
-        let _ = std::fs::remove_file(&img);
+    let (fa, fd, fe) = (first["a"], first["d"], first["e"]);
+    let a_last = first["a"] + 1; // `a` is two sectors, allocated one after the other
+    let free = 200usize;
+    type Damage = Box<dyn Fn(&mut Vec<u8>)>;
+    // (F = 2 FAT sectors on this disk, so the root is sector 3)
+    let cases: Vec<(&str, Damage)> = vec![
+        ("a leaked sector", Box::new(move |d| put32(d, fat_at(free), 0xFFFF_FFFF))),
+        ("slack after a file", Box::new(move |d| {
+            put32(d, fat_at(a_last), free as u32);
+            put32(d, fat_at(free), 0xFFFF_FFFF);
+        })),
+        ("a stale ..", Box::new(move |d| put32(d, fd * 512 + 32, fe as u32))),
+        ("a missing ..", Box::new(move |d| d[fd * 512..fd * 512 + 64].fill(0))),
+        ("a bad name", Box::new(move |d| {
+            let o = entry(d, 3, "b");
+            d[o] = b'!';
+        })),
+        ("a name twice", Box::new(move |d| {
+            let o = entry(d, 3, "b");
+            d[o] = b'a';
+        })),
+        ("bad flags", Box::new(move |d| {
+            let o = entry(d, 3, "b");
+            d[o + 36] = 0x80;
+        })),
+        ("shared sectors", Box::new(move |d| {
+            let o = entry(d, 3, "b");
+            put32(d, o + 32, fa as u32);
+        })),
+        ("a chain that loops", Box::new(move |d| put32(d, fat_at(a_last), fa as u32))),
+        ("a chain shorter than the size", Box::new(move |d| {
+            let o = entry(d, 3, "a");
+            d[o + 40..o + 48].copy_from_slice(&3000u64.to_le_bytes());
+        })),
+        ("a chain off the disk", Box::new(move |d| put32(d, fat_at(fa), 0x0FFF_FFF0))),
+        ("a chain through a free sector", Box::new(move |d| put32(d, fat_at(fa), 0))),
+        ("a FAT entry that is not reserved", Box::new(|d| put32(d, fat_at(1), 0))),
+        ("an empty file with a chain", Box::new(move |d| {
+            put32(d, fat_at(free), 0xFFFF_FFFF);
+            let o = entry(d, 3, "emp");
+            put32(d, o + 32, free as u32);
+        })),
+        ("a directory with no sectors", Box::new(move |d| {
+            let o = entry(d, 3, "d");
+            put32(d, o + 32, 0);
+        })),
+        ("two things at once", Box::new(move |d| {
+            put32(d, fat_at(free), 0xFFFF_FFFF);
+            let o = entry(d, 3, "b");
+            d[o + 36] = 0x40;
+        })),
+    ];
+    for (what, damage) in &cases {
+        let mut bad = good.clone();
+        damage(&mut bad);
+        assert_ne!(bad, good, "{what}");
+        let host = {
+            let mut m = Mem(bad.clone());
+            let mut fs = Fs::mount(&mut m).unwrap();
+            fs.fsck(false).unwrap().findings.len()
+        };
+        let (n, out) = guest_fsck(&bad);
+        assert!(host > 0, "{what}: the host sees nothing wrong");
+        assert_eq!(n, host, "{what}: guest found {n}, host {host}\n{out}");
     }
+}
+
+#[test]
+fn fsck_names_the_problem_and_what_a_crash_can_cause() {
+    let c = code(700);
+    let mut d = Mem(blank(64));
+    Fs::mkfs(&mut d).unwrap();
+    {
+        let mut fs = Fs::mount(&mut d).unwrap();
+        let r = fs.root();
+        fs.write("file", r, &c[..700]).unwrap();
+        fs.mkdir("sub", r).unwrap();
+    }
+    let mut bad = d.0.clone();
+    bad[512 + 40 * 4..512 + 40 * 4 + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // a leaked sector
+    let (n, out) = guest_fsck(&bad);
+    assert_eq!(n, 1);
+    assert!(out.contains("1 sector(s) are in use but nothing reaches them (a crash can leave this); the first is 40\n"), "{out}");
+    assert!(out.contains("1 problem(s); repair on the host: vcomp fs check IMAGE --fix\n"), "{out}");
+    let mut bad = d.0.clone();
+    let o = 2 * 512 + 64; // the entry in slot 1 of the root
+    bad[o] = b'!';
+    let (_, out) = guest_fsck(&bad);
+    assert!(out.contains("directory at sector 2: '!ile' has a bad name\n"), "{out}");
+}
+
+#[test]
+fn fsck_says_so_when_the_bitmap_will_not_fit_in_ram() {
+    // 36 KiB of RAM leaves nothing above the program area (0x8000) once the stack has its share
+    let s = monitor_with_ram("mkfs\nfsck\n", blank(64), 0x9000);
+    assert!(s.out.contains("> fsck\nnot enough RAM for that\n"), "{}", s.out);
+    let s = monitor("mkfs\nfsck\n", blank(64));
+    assert!(s.out.contains("> fsck\n0 files, 1 directories, no problems\n"), "{}", s.out);
 }

@@ -599,13 +599,39 @@ disk_fail:
         jmp     abort
 
 ; ---------------------------------------------------------------- the file system
-; Every command mounts first (reads the superblock and directory afresh), so none of them ever
-; works on a stale copy. fs_fail turns an FSE_* status into a message.
+; Every command mounts first (reads the superblock afresh), so none of them ever works on a stale
+; copy. The working directory is checked then too: if it has been deleted or moved away from
+; underneath us, the monitor says so and goes back to /. fs_fail turns an FSE_* status into a message.
+
+; try_mount: mount and check the working directory. Returns the FSE_* status in r1. When it is
+; FSE_OK, r10-r13 are as they were.
+try_mount:
+        enter
+        push2   r10, r11
+        push2   r12, r13
+        call    fs_mount
+        cmpi    r1, FSE_OK
+        bne     tm_out                  ; (a failure leaves the stack as it was on entry to fs_mount,
+        ldv     r1, fs_cwd              ;  so the pops below still match)
+        cmpi    r1, 0
+        beq     tm_ok
+        call    fs_pwd                  ; walks up from it: damaged if it is not where its .. says
+        cmpi    r1, FSE_OK
+        beq     tm_ok
+        li      r1, fs_cwd
+        st64    [r1], r0
+        say     msg_cwd_gone
+tm_ok:
+        li      r1, FSE_OK
+tm_out:
+        pop2    r12, r13
+        pop2    r10, r11
+        leave
 
 ; do_mount: mount, or report why not and go back to the prompt.
 do_mount:
         enter
-        call    fs_mount
+        call    try_mount
         cmpi    r1, FSE_OK
         bne     fs_fail
         leave
@@ -618,77 +644,292 @@ fs_fail:
         ld64    r2, [r2]
         jmp     abort
 
-; find_file: r1 = name. Returns its directory entry in r1, or aborts: "no such file".
-find_file:
-        enter
-        call    fs_find
-        cmpi    r1, 0
-        beq     no_file
-        leave
-no_file:
-        fail    msg_nofile
+; put_dd: print r1 (0-99) as two digits. Clobbers r1-r3.
+put_dd:
+        mov     r2, r1
+        li      r3, 10
+        divu    r2, r3
+        remu    r1, r3
+        addi    r2, 48
+        addi    r1, 48
+        st8     [r0 + CON_OUT], r2
+        st8     [r0 + CON_OUT], r1
+        ret
 
-; ls: the files, then the free space.
+; put_udec_w: print r1 in a field r2 characters wide, right-aligned. Clobbers r1-r5.
+put_udec_w:
+        enter
+        push    r1
+        li      r4, 1                   ; r4 = digits
+        mov     r3, r1
+pw_cnt:
+        cmpi    r3, 10
+        bltu    pw_counted
+        li      r5, 10
+        divu    r3, r5
+        addi    r4, 1
+        jmp     pw_cnt
+pw_counted:
+        cmp     r2, r4
+        bltu    pw_print
+        sub     r2, r4                  ; r2 = spaces to add
+pw_pad:
+        cmpi    r2, 0
+        beq     pw_print
+        call    put_space
+        addi    r2, -1
+        jmp     pw_pad
+pw_print:
+        pop     r1
+        print_udec r1
+        leave
+
+; put_date: print the Unix time in r1 as YYYY-MM-DD HH:MM (UTC). Clobbers r1-r9.
+put_date:
+        enter
+        push2   r10, r11
+        push2   r12, r13
+        li      r2, 86400
+        mov     r10, r1
+        divu    r10, r2                 ; r10 = days since 1970-01-01
+        remu    r1, r2
+        mov     r11, r1                 ; r11 = seconds into the day
+        addi    r10, 719468             ; days from 0000-03-01
+        li      r2, 146097
+        mov     r12, r10
+        divu    r12, r2                 ; r12 = era
+        mul     r2, r12
+        sub     r10, r2                 ; r10 = day of the era
+        mov     r1, r10
+        li      r2, 1460
+        divu    r1, r2
+        mov     r3, r10
+        li      r2, 36524
+        divu    r3, r2
+        mov     r4, r10
+        li      r2, 146096
+        divu    r4, r2
+        mov     r13, r10
+        sub     r13, r1
+        add     r13, r3
+        sub     r13, r4
+        li      r2, 365
+        divu    r13, r2                 ; r13 = year of the era
+        li      r2, 400
+        mul     r12, r2
+        add     r12, r13                ; r12 = the year (counting from March)
+        mov     r1, r13
+        li      r2, 365
+        mul     r1, r2
+        mov     r3, r13
+        shri    r3, 2
+        add     r1, r3
+        mov     r3, r13
+        li      r2, 100
+        divu    r3, r2
+        sub     r1, r3
+        sub     r10, r1                 ; r10 = day of the year
+        mov     r1, r10
+        li      r2, 5
+        mul     r1, r2
+        addi    r1, 2
+        li      r2, 153
+        divu    r1, r2                  ; r1 = month, counting from March
+        mov     r3, r1
+        li      r2, 153
+        mul     r3, r2
+        addi    r3, 2
+        li      r2, 5
+        divu    r3, r2
+        sub     r10, r3
+        addi    r10, 1                  ; r10 = day of the month
+        cmpi    r1, 10
+        bgeu    pd_late
+        addi    r1, 3
+        jmp     pd_month
+pd_late:
+        addi    r1, -9
+pd_month:
+        mov     r13, r1                 ; r13 = month
+        cmpi    r13, 3
+        bgeu    pd_year
+        addi    r12, 1                  ; January and February belong to the next year
+pd_year:
+        mov     r1, r12
+        li      r2, 100
+        divu    r1, r2
+        call    put_dd
+        mov     r1, r12
+        li      r2, 100
+        remu    r1, r2
+        call    put_dd
+        li      r1, '-'
+        call    putc
+        mov     r1, r13
+        call    put_dd
+        li      r1, '-'
+        call    putc
+        mov     r1, r10
+        call    put_dd
+        call    put_space
+        mov     r1, r11
+        li      r2, 3600
+        divu    r1, r2
+        call    put_dd
+        li      r1, ':'
+        call    putc
+        mov     r1, r11
+        li      r2, 3600
+        remu    r1, r2
+        li      r2, 60
+        divu    r1, r2
+        call    put_dd
+        pop2    r12, r13
+        pop2    r10, r11
+        leave
+
+; put_entry: r1 = a directory entry, r2 = nonzero for a long line. Print it: its name (and / if it is
+; a directory), or `dxr size date name` for a long one. Clobbers r1-r9.
+put_entry:
+        enter
+        push2   r10, r11
+        mov     r10, r1
+        ld8     r11, [r10 + FSX_FLAGS]
+        cmpi    r2, 0
+        beq     pe_name
+        li      r1, '-'
+        mov     r2, r11
+        andi    r2, FSF_DIR
+        beq     pe_x
+        li      r1, 'd'
+pe_x:
+        call    putc
+        li      r1, '-'
+        mov     r2, r11
+        andi    r2, FSF_EXEC
+        beq     pe_r
+        li      r1, 'x'
+pe_r:
+        call    putc
+        li      r1, '-'
+        mov     r2, r11
+        andi    r2, FSF_RO
+        beq     pe_size
+        li      r1, 'r'
+pe_size:
+        call    putc
+        call    put_space
+        andi    r11, FSF_DIR
+        beq     pe_file
+        say     msg_dirsize
+        jmp     pe_date
+pe_file:
+        ld64    r1, [r10 + FSX_SIZE]
+        li      r2, 10
+        call    put_udec_w
+pe_date:
+        call    put_space
+        ld64    r1, [r10 + FSX_MTIME]
+        call    put_date
+        call    put_space
+pe_name:
+        mov     r2, r10
+        call    puts
+        ld8     r1, [r10 + FSX_FLAGS]
+        andi    r1, FSF_DIR
+        beq     pe_done
+        li      r1, '/'
+        call    putc
+pe_done:
+        call    newline
+        pop2    r10, r11
+        leave
+
+; ls [-l] [PATH]: the entries of a directory (the working directory by default), or one file.
 cmd_ls:
         enter
+        li      r10, 0                  ; r10 = long?
+        li      r11, 1                  ; r11 = the word the path would be
+        li      r1, argc_var
+        ld64    r12, [r1]
+        cmpi    r12, 2
+        blt     ls_nolong
+        strarg  1
+        li      r2, s_dash_l
+        call    streq
+        cmpi    r1, 0
+        beq     ls_nolong
+        li      r10, 1
+        li      r11, 2
+ls_nolong:
+        li      r13, s_empty            ; r13 = the path
+        cmp     r11, r12
+        bge     ls_go
+        mov     r1, r11
+        call    arg_str
+        mov     r13, r1
+ls_go:
         call    do_mount
-        li      r10, FS_DIR
-        li      r11, fs_dir_sectors
-        ld64    r11, [r11]
-        shli    r11, 4                  ; r11 = entries left
-ls_loop:
-        cmpi    r11, 0
-        beq     ls_done
-        ld8     r1, [r10]
-        cmpi    r1, 0
-        beq     ls_next                 ; free
-        mov     r12, r10
-        li      r13, 0                  ; r13 = characters printed
-ls_ch:
-        ld8     r1, [r12]
-        cmpi    r1, 0
-        beq     ls_pad
-        call    putc
-        addi    r12, 1
-        addi    r13, 1
-        jmp     ls_ch
-ls_pad:
-        cmpi    r13, 16
-        bgeu    ls_size
-        call    put_space
-        addi    r13, 1
-        jmp     ls_pad
-ls_size:
-        ld64    r1, [r10 + 24]
-        print_udec r1
-        say     msg_ls_bytes
-        ld64    r1, [r10 + 16]
-        print_udec r1
-        call    newline
+        mov     r1, r13
+        call    fs_stat
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        li      r1, FS_ENT
+        ld8     r2, [r1 + FSX_FLAGS]
+        andi    r2, FSF_DIR
+        bne     ls_dir
+        mov     r2, r10
+        call    put_entry               ; a file: only that one
+        leave
+ls_dir:
+        call    fs_ls_start
+        cmpi    r1, FSE_OK
+        bne     fs_fail
 ls_next:
-        addi    r10, FS_ENTRY
-        addi    r11, -1
-        jmp     ls_loop
+        call    fs_ls_next
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        cmpi    r2, 0
+        beq     ls_done
+        mov     r1, r2
+        mov     r2, r10
+        call    put_entry
+        jmp     ls_next
 ls_done:
-        call    fs_free
-        print_udec r1
-        say     msg_ls_free
         leave
 
-; cat NAME: print a file as text (anything unprintable shows as a dot).
+; load_file: r1 = a path (mounted already). Reads the file to USER_BASE and returns its size in r1.
+load_file:
+        enter
+        call    fs_open
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        li      r1, FS_ENT
+        ld64    r4, [r1 + FSX_SIZE]
+        ramsize r5
+        li      r6, USER_BASE + 0x4800  ; leave room for the last sector's tail and the stack
+        sub     r5, r6
+        cmp     r5, r4
+        bltu    lf_big
+        li      r1, USER_BASE
+        call    fs_load
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        li      r1, FS_ENT
+        ld64    r1, [r1 + FSX_SIZE]
+        leave
+lf_big:
+        fail    msg_toobig
+
+; cat PATH: print a file as text (anything unprintable shows as a dot).
 cmd_cat:
         enter
         strarg  1
         mov     r10, r1
         call    do_mount
         mov     r1, r10
-        call    find_file
-        mov     r11, r1                 ; r11 = its entry
-        li      r2, USER_BASE
-        call    fs_read
-        cmpi    r1, FSE_OK
-        bne     fs_fail
-        ld64    r12, [r11 + 24]         ; r12 = bytes left
+        call    load_file
+        mov     r12, r1                 ; r12 = bytes left
         cmpi    r12, 0
         beq     cat_done
         li      r13, USER_BASE
@@ -715,8 +956,14 @@ cat_put:
 cat_done:
         leave
 
-; save NAME ADDR LEN: store LEN bytes of RAM as a file, replacing one with that name.
+; save PATH ADDR LEN: store LEN bytes of RAM as a file, replacing one with that name.
+; append PATH ADDR LEN: add them to the end of a file that is there already.
 cmd_save:
+        li      r13, 0
+        jmp     save_go
+cmd_append:
+        li      r13, 1
+save_go:
         enter
         strarg  1
         mov     r10, r1
@@ -728,55 +975,275 @@ cmd_save:
         mov     r1, r10
         mov     r2, r11
         mov     r3, r12
+        cmpi    r13, 0
+        bne     save_append
+        li      r4, 0
         call    fs_create
+        jmp     save_check
+save_append:
+        call    fs_append
+save_check:
         cmpi    r1, FSE_OK
         bne     fs_fail
         say     msg_ok
         leave
 
-; rm NAME: delete a file.
+; rm PATH: delete a file.  rmdir PATH: delete an empty directory.  mkdir PATH: make one.
 cmd_rm:
+        li      r13, fs_remove
+        jmp     path_cmd
+cmd_rmdir:
+        li      r13, fs_rmdir
+        jmp     path_cmd
+cmd_mkdir:
+        li      r13, fs_mkdir
+path_cmd:
         enter
         strarg  1
         mov     r10, r1
         call    do_mount
         mov     r1, r10
-        call    find_file
-        call    fs_remove
+        callr   r13
         cmpi    r1, FSE_OK
         bne     fs_fail
         say     msg_ok
         leave
 
-; mkfs [N]: format the disk with N directory sectors (default 2). Erases every file.
+; mv FROM TO: rename a file or directory, or move it (into TO, if that is a directory).
+cmd_mv:
+        enter
+        strarg  1
+        mov     r10, r1
+        strarg  2
+        mov     r11, r1
+        call    do_mount
+        mov     r1, r10
+        mov     r2, r11
+        call    fs_rename
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        say     msg_ok
+        leave
+
+; chmod PATH +x | -x | +w | -w: make a file executable (or not) or writable (or read-only).
+cmd_chmod:
+        enter
+        strarg  1
+        mov     r10, r1
+        strarg  2
+        mov     r11, r1
+        li      r12, chmod_modes
+chm_loop:
+        ld64    r2, [r12]
+        cmpi    r2, 0
+        beq     chm_bad
+        mov     r1, r11
+        call    streq
+        cmpi    r1, 0
+        bne     chm_found
+        addi    r12, 24
+        jmp     chm_loop
+chm_found:
+        call    do_mount
+        mov     r1, r10
+        ld64    r2, [r12 + 8]
+        ld64    r3, [r12 + 16]
+        call    fs_chmod
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        say     msg_ok
+        leave
+chm_bad:
+        fail    msg_chmod
+
+; cd [PATH]: change the working directory (to / with no path).  pwd: print it.
+cmd_cd:
+        enter
+        li      r10, s_slash
+        li      r1, argc_var
+        ld64    r1, [r1]
+        cmpi    r1, 2
+        blt     cd_go
+        strarg  1
+        mov     r10, r1
+cd_go:
+        call    do_mount
+        mov     r1, r10
+        call    fs_chdir
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        leave
+
+cmd_pwd:
+        enter
+        call    do_mount
+        ldv     r1, fs_cwd
+        call    fs_pwd
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        call    puts
+        call    newline
+        leave
+
+; df: the free space.
+cmd_df:
+        enter
+        call    do_mount
+        call    fs_df
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        print_udec r2
+        say     msg_df_of
+        ldv     r1, fs_total
+        print_udec r1
+        say     msg_df_free
+        leave
+
+; fsck: check the whole file system and say what is wrong with it. It does not repair anything; the host
+; does that (vcomp fs check IMAGE --fix). The bitmap goes at USER_BASE, so a program loaded there is lost.
+cmd_fsck:
+        enter
+        call    do_mount
+        li      r1, fsck_report
+        li      r2, USER_BASE
+        ramsize r3
+        li      r4, 0x4800
+        sub     r3, r4
+        call    fs_fsck
+        cmpi    r1, FSE_OK
+        bne     fs_fail
+        mov     r10, r2
+        mov     r11, r3
+        mov     r12, r4
+        print_udec r10
+        say     msg_fk_files
+        print_udec r11
+        say     msg_fk_dirs
+        cmpi    r12, 0
+        bne     fsck_bad
+        say     msg_fk_clean
+        leave
+fsck_bad:
+        print_udec r12
+        say     msg_fk_problems
+        leave
+
+; fsck_report: fs_fsck's report routine (see lib/fsck.asm): r1 = FSK_* code, r2 = a sector, r3 = the entry or 0,
+; r4 = a number. Prints one line.
+fsck_report:
+        enter
+        push2   r10, r11
+        push2   r12, r13
+        mov     r10, r1
+        mov     r11, r2
+        mov     r12, r3
+        mov     r13, r4
+        cmpi    r10, FSK_FAT
+        bne     fkr_notfat
+        say     msg_fk_fat
+        print_udec r11
+        jmp     fkr_tail
+fkr_notfat:
+        cmpi    r10, FSK_LEAK
+        bne     fkr_dir
+        print_udec r13
+        say     msg_fk_leak
+        print_udec r11
+        jmp     fkr_tail
+fkr_dir:
+        say     msg_fk_dir
+        print_udec r11
+        say     msg_fk_colon
+        cmpi    r12, 0
+        beq     fkr_tail
+        li      r1, 39                  ; '
+        call    putc
+        li      r5, 32
+fkr_name:
+        ld8     r1, [r12]
+        cmpi    r1, 0
+        beq     fkr_named
+        cmpi    r1, 32
+        blt     fkr_dot
+        cmpi    r1, 127
+        blt     fkr_put
+fkr_dot:
+        li      r1, '.'
+fkr_put:
+        call    putc
+        addi    r12, 1
+        addi    r5, -1
+        bne     fkr_name
+fkr_named:
+        li      r1, 39
+        call    putc
+        call    put_space
+fkr_tail:
+        shli    r10, 3
+        li      r1, fsck_tails
+        add     r1, r10
+        ld64    r2, [r1]
+        call    puts
+        cmpi    r10, 80                 ; FSK_SLACK * 8
+        bne     fkr_nl
+        say     msg_fk_by
+        print_udec r13
+fkr_nl:
+        call    newline
+        pop2    r12, r13
+        pop2    r10, r11
+        leave
+
+; clock [SECONDS]: make every file time SECONDS (Unix time) from now on; no argument or 0 goes back
+; to the machine's clock. (For tests: two disks built the same way are then identical.)
+cmd_clock:
+        enter
+        arg_or  1, 0
+        stv     fs_fixed_time, r1
+        say     msg_ok
+        leave
+
+; mkfs: format the disk. Erases every file.
 cmd_mkfs:
         enter
-        arg_or  1, FS_DEFAULT_DIR
         call    fs_mkfs
         cmpi    r1, FSE_OK
         bne     fs_fail
+        li      r1, fs_cwd
+        st64    [r1], r0
         say     msg_ok
         leave
 
-; run NAME | SECTOR [N]: load a file, or N sectors (default 1) from SECTOR, at USER_BASE and
-; call it. A name wins over a number that happens to look like it (use 0x or # for the number).
+; run PATH | SECTOR [N]: load an executable file, or N sectors (default 1) from SECTOR, at USER_BASE
+; and call it. A name wins over a number that happens to look like it (use 0x or # for the number).
 ; A program that ends with ret comes back here; one that halts ends the machine.
 cmd_run:
         enter
         strarg  1
         mov     r10, r1
-        call    fs_mount
+        call    try_mount               ; no file system, or no such file: it can only be a sector
         cmpi    r1, FSE_OK
-        bne     run_sector              ; no file system: it can only be a sector
+        bne     run_sector
         mov     r1, r10
-        call    fs_find
-        cmpi    r1, 0
-        beq     run_sector
-        li      r2, USER_BASE
-        call    fs_read
+        call    fs_stat
         cmpi    r1, FSE_OK
-        bne     fs_fail
+        bne     run_sector
+        li      r1, FS_ENT
+        ld8     r2, [r1 + FSX_FLAGS]
+        andi    r2, FSF_DIR
+        bne     run_isdir
+        ld8     r2, [r1 + FSX_FLAGS]
+        andi    r2, FSF_EXEC
+        beq     run_noexec
+        strarg  1
+        call    load_file
         jmp     run_go
+run_isdir:
+        li      r1, FSE_ISDIR
+        jmp     fs_fail
+run_noexec:
+        li      r1, FSE_NOEXEC
+        jmp     fs_fail
 run_sector:
         arg     1
         mov     r10, r1
@@ -802,14 +1269,46 @@ cmd_go:
         .include "lib/console.asm"
         .include "lib/disk.asm"
         .include "lib/fs.asm"
+        .include "lib/fsck.asm"
 
         .data
 msg_banner:   .string "vcomp monitor - numbers are hex (#n for decimal), 'help' lists commands\n"
 msg_prompt:   .string "> "
 msg_ok:       .string "ok\n"
-msg_nofile:   .string "no such file"
-msg_ls_bytes: .string " bytes  sector "
-msg_ls_free:  .string " sectors free\n"
+msg_fk_files: .string " files, "
+msg_fk_dirs:  .string " directories, "
+msg_fk_clean: .string "no problems\n"
+msg_fk_problems: .string " problem(s); repair on the host: vcomp fs check IMAGE --fix\n"
+msg_fk_fat:   .string "FAT entry "
+msg_fk_dir:   .string "directory at sector "
+msg_fk_colon: .string ": "
+msg_fk_leak:  .string " sector(s) are in use but nothing reaches them (a crash can leave this); the first is "
+msg_fk_by:    .string " sector(s)"
+fsck_tails:   .quad   s_empty, ft_fat, ft_stale, ft_nodot, ft_name, ft_twice, ft_flags, ft_chain, ft_short, ft_shared, ft_slack, s_empty, ft_deep
+ft_fat:       .string " should be reserved"
+ft_stale:     .string "'..' names the wrong parent (a crash can leave this)"
+ft_nodot:     .string "has no '..'"
+ft_name:      .string "has a bad name"
+ft_twice:     .string "appears twice in its directory"
+ft_flags:     .string "has bad flags"
+ft_chain:     .string "has a damaged chain of sectors"
+ft_short:     .string "has fewer sectors than its size needs"
+ft_shared:    .string "uses sectors that another name owns (a crash can leave this)"
+ft_slack:     .string "has more sectors than its size needs (a crash can leave this), by"
+ft_deep:      .string "is nested too deep"
+msg_dirsize:  .string "         -"
+msg_df_of:    .string " of "
+msg_df_free:  .string " sectors free\n"
+msg_cwd_gone: .string "the working directory is gone; back at /\n"
+msg_toobig:   .string "that file is too big to load"
+msg_chmod:    .string "chmod PATH +x, -x, +w or -w"
+s_dash_l:     .string "-l"
+s_empty:      .string ""
+s_slash:      .string "/"
+s_px:         .string "+x"
+s_mx:         .string "-x"
+s_pw:         .string "+w"
+s_mw:         .string "-w"
 msg_ram:      .string "ram:  "
 msg_bytes:    .string " bytes\n"
 msg_disk:     .string "disk: "
@@ -830,28 +1329,46 @@ msg_help:     .ascii  "commands (numbers are hex; #n is decimal):\n"
               .ascii  "  poke ADDR BYTE...      store up to 14 bytes at consecutive addresses (p)\n"
               .ascii  "  read SECTOR ADDR [N]   disk -> RAM, N sectors, default 1 (r)\n"
               .ascii  "  write SECTOR ADDR [N]  RAM -> disk (w)\n"
-              .ascii  "  run NAME | SECTOR [N]  load a file (or N sectors) at 0x8000 and call it\n"
-              .ascii  "  ls                     list the files on the disk\n"
-              .ascii  "  cat NAME               show a file as text\n"
-              .ascii  "  save NAME ADDR LEN     store LEN bytes of RAM as a file\n"
-              .ascii  "  rm NAME                delete a file\n"
-              .ascii  "  mkfs [N]               format the disk, N directory sectors (default 2)\n"
+              .ascii  "  run PATH | SECTOR [N]  load an executable file (or N sectors) at 0x8000 and call it\n"
+              .ascii  "  ls [-l] [PATH]         list a directory (-l: flags, size, date); / ends a directory\n"
+              .ascii  "  cat PATH               show a file as text\n"
+              .ascii  "  save PATH ADDR LEN     store LEN bytes of RAM as a file\n"
+              .ascii  "  append PATH ADDR LEN   add LEN bytes of RAM to the end of a file\n"
+              .ascii  "  rm PATH                delete a file\n"
+              .ascii  "  mkdir PATH, rmdir PATH make, or delete an empty, directory\n"
+              .ascii  "  mv FROM TO             rename or move a file or directory\n"
+              .ascii  "  chmod PATH +x|-x|+w|-w executable or not; writable or read-only\n"
+              .ascii  "  cd [PATH], pwd         change, or show, the working directory\n"
+              .ascii  "  df                     free sectors\n"
+              .ascii  "  clock [SECONDS]        fix the time files get (0: use the real clock)\n"
+              .ascii  "  fsck                   check the file system (repairs: vcomp fs check IMAGE --fix)\n"
+              .ascii  "  mkfs                   format the disk (erases every file)\n"
               .ascii  "  go ADDR                call the code at ADDR (g)\n"
               .ascii  "  info                   RAM and disk sizes (i)\n"
               .ascii  "  help                   this list (?)\n"
               .string "  quit [CODE]            leave the monitor (q)\n"
 
 ; FSE_* status -> message
-fs_errors:    .quad   fe_ok, fe_disk, fe_nofs, fe_damaged, fe_nofile, fe_full, fe_dirfull, fe_name, fe_size
+fs_errors:    .quad   fe_ok, fe_disk, fe_nofs, fe_damaged, fe_nofile, fe_full, fe_name, fe_size
+              .quad   fe_old, fe_exists, fe_notdir, fe_isdir, fe_notempty, fe_ro, fe_path, fe_self, fe_noexec, fe_noram
 fe_ok:        .string "ok"
 fe_disk:      .string "disk: no disk, or the host could not read or write the image"
 fe_nofs:      .string "no file system on this disk (try mkfs)"
 fe_damaged:   .string "the file system is damaged (mkfs starts over, and erases it)"
-fe_nofile:    .string "no such file"
+fe_nofile:    .string "no such file or directory"
 fe_full:      .string "the disk is full"
-fe_dirfull:   .string "the directory is full"
-fe_name:      .string "bad file name (up to 15 of letters, digits and . _ -, not starting with a digit)"
-fe_size:      .string "bad size: N is 1 to 4 directory sectors, and the disk needs room for a file"
+fe_name:      .string "bad name (up to 31 of letters, digits and . _ -, not starting with a digit)"
+fe_size:      .string "the disk is too small to format"
+fe_old:       .string "this disk has the old version 1 file system (convert it with: vcomp fs upgrade OLD NEW)"
+fe_exists:    .string "that name is already taken"
+fe_notdir:    .string "not a directory"
+fe_isdir:     .string "that is a directory"
+fe_notempty:  .string "the directory is not empty"
+fe_ro:        .string "read-only (chmod PATH +w to change that)"
+fe_path:      .string "bad path"
+fe_self:      .string "a directory cannot move into itself"
+fe_noexec:    .string "not executable (chmod PATH +x first)"
+fe_noram:     .string "not enough RAM for that"
 
 ; fault vector -> name, for the fault handler
 fault_names:  .quad   n_fault_pit, n_fault_illegal, n_fault_memory, n_fault_divide
@@ -887,7 +1404,17 @@ commands:
         .quad   n_ls, cmd_ls
         .quad   n_cat, cmd_cat
         .quad   n_save, cmd_save
+        .quad   n_append, cmd_append
         .quad   n_rm, cmd_rm
+        .quad   n_rmdir, cmd_rmdir
+        .quad   n_mkdir, cmd_mkdir
+        .quad   n_mv, cmd_mv
+        .quad   n_chmod, cmd_chmod
+        .quad   n_cd, cmd_cd
+        .quad   n_pwd, cmd_pwd
+        .quad   n_df, cmd_df
+        .quad   n_clock, cmd_clock
+        .quad   n_fsck, cmd_fsck
         .quad   n_mkfs, cmd_mkfs
         .quad   n_info, cmd_info
         .quad   n_i, cmd_info
@@ -910,12 +1437,29 @@ n_g:    .string "g"
 n_ls:   .string "ls"
 n_cat:  .string "cat"
 n_save: .string "save"
+n_append: .string "append"
 n_rm:   .string "rm"
+n_rmdir: .string "rmdir"
+n_mkdir: .string "mkdir"
+n_mv:   .string "mv"
+n_chmod: .string "chmod"
+n_cd:   .string "cd"
+n_pwd:  .string "pwd"
+n_df:   .string "df"
+n_fsck: .string "fsck"
+n_clock: .string "clock"
 n_mkfs: .string "mkfs"
 n_info: .string "info"
 n_i:    .string "i"
 n_quit: .string "quit"
 n_qq:   .string "q"
+
+chmod_modes:                            ; text, flags to set, flags to clear
+        .quad   s_px, FSF_EXEC, 0
+        .quad   s_mx, 0, FSF_EXEC
+        .quad   s_pw, 0, FSF_RO
+        .quad   s_mw, FSF_RO, 0
+        .quad   0
 
 saved_sp: .quad 0
 argc_var: .quad 0

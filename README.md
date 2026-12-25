@@ -283,82 +283,104 @@ arpeggio and noise drums). From Forth, `examples/forth/music.fs` has `NOTE ( ch 
 The tests are in `tests/audio.rs`.
 
 ## File system
-A small file system on the disk, so programs and data have names instead of sector numbers. The
-host reads and writes it with `vcomp fs` (`src/fs.rs`), a guest program with `examples/lib/fs.asm`,
-and the monitor uses that library for its file commands. The two implementations are separate code
-that follow one format, and `tests/fs.rs` makes them build the same disks byte for byte.
+A small file system (VCFS version 2) on the disk, so programs and data have names and directories instead
+of sector numbers. The host reads and writes it with `vcomp fs` (`src/fs.rs`), a guest program with
+`examples/lib/fs.asm`, and the monitor and the Forth use that library. The two implementations are
+separate code that follow one format, and `tests/fs.rs` makes them build the same disks byte for byte
+(with a fixed clock). The design and the reasons for it are in `docs/vcfs2.md`; this is the summary.
 
-**Format** (little-endian, 512-byte sectors; `src/fs.rs` has the full description):
+**Format** (little-endian, 512-byte sectors):
 
 | Sectors | Holds |
 |---|---|
-| 0 | superblock: magic `"VCFS"` + version 1, total sectors, directory sectors D (1 to 4), first data sector (`1 + D`) |
-| 1 to D | the directory: 16 entries of 32 bytes per sector, each a 16-byte NUL-padded name, first sector and size in bytes. A first byte of 0 is a free entry |
-| 1 + D and on | file data. A file is one run of consecutive sectors, the last zero-padded |
+| 0 | superblock: magic `"VCFS"` + version 2, total sectors, FAT sectors F, root directory sector |
+| 1 to F | the FAT: one 32-bit entry per sector. 0 free, `0xFFFFFFFF` end of chain, `0xFFFFFFFE` reserved, else the next sector |
+| F + 1 | the root directory; every other sector is file data or a directory sector |
 
-- A name is 1 to 15 characters of `A-Z a-z 0-9 . _ -`, starting with a letter or `_`, and is case-sensitive.
-- A new file goes in the lowest run of sectors where it fits (first fit) and the first free directory
-  entry. Replacing a file frees its old sectors first, so a file can be rewritten in place even on a
-  full disk. Files never move, so deleting leaves holes that only a later, smaller file can fill.
-- Data is written before the directory, and a failure that is found before anything is written (bad
-  name, full directory, no room) changes nothing. There is no journal: stopping the machine in the
-  middle of a `save` can lose or garble that file (a replacement may be written over its own old sectors),
-  but never the others.
-- No subdirectories, timestamps or permissions. Disks are not in snapshots, and neither are files.
+- A directory is a chain of sectors of 64-byte entries (8 to a sector): a 31-character name, first sector,
+  flags (directory, executable, read-only), a 64-bit size, modified and created times. Slot 0 of every
+  directory is `..`. A name is `A-Z a-z 0-9 . _ -`, starting with a letter or `_`; paths use `/`, `.` and `..`.
+- Files and directories grow by chains, so a disk can have up to 2^32 sectors and nothing needs to be contiguous.
+- Every change is **one sector write that commits it**, after the data is in place: a power cut can leak
+  sectors, leave a chain longer than its size, or leave a stale `..`, but never a damaged file. `fsck` finds
+  all of those, and the host's `check --fix` repairs them. A replacement needs room for both copies.
+- A version 1 disk is recognised and left alone; `vcomp fs upgrade OLD NEW` copies it into a new image.
+- Disks are not in snapshots, and neither are files.
 
 **From the host.**
 ```
-vcomp fs mkfs demo.img --size 64K          # format (--size makes the image; --dir N sets directory sectors)
-vcomp fs put demo.img examples/user_hello.asm            # a .asm is assembled for 0x8000 and named user_hello
-vcomp fs put demo.img notes.txt                          # anything else is stored as it is
-vcomp fs ls demo.img                                     # name, size, first sector
-vcomp fs get demo.img notes.txt back.txt                 # (OUT of - is stdout)
-vcomp fs rm demo.img notes.txt
-vcomp fs check demo.img                                  # overlaps, bad names, files outside the data area (exit 1)
+vcomp fs mkfs demo.img --size 64K          # format (--size makes the image)
+vcomp fs put demo.img examples/user_hello.asm            # a .asm is assembled for 0x8000, named user_hello, made executable
+vcomp fs mkdir demo.img /docs
+vcomp fs put demo.img notes.txt /docs                    # into a directory; anything else is stored as it is
+vcomp fs ls -l -R demo.img                               # flags (d x r), size, modified, name
+vcomp fs get demo.img /docs/notes.txt back.txt           # (OUT of - is stdout)
+vcomp fs mv demo.img /docs/notes.txt /notes.txt          # also: rm, rmdir, append, chmod +x|-x|+w|-w, touch, df
+vcomp fs check demo.img [--fix]                          # exit 1 if anything is wrong
 ```
 
-**From the monitor** (`vcomp run examples/monitor.asm --disk demo.img`):
+**From the monitor** (`vcomp run examples/monitor.asm --disk demo.img`). Paths are as above, relative to
+a working directory that starts at `/`.
 
 | Command | |
 |---|---|
-| `ls` | files with their sizes and sectors, then the free sectors |
-| `cat NAME` | show a file as text (unprintable bytes are dots) |
-| `save NAME ADDR LEN` | store `LEN` bytes of RAM as a file, replacing one of that name |
-| `rm NAME` | delete a file |
-| `mkfs [N]` | format the disk with `N` directory sectors (default 2). **Erases every file** |
-| `run NAME` | load a file at `0x8000` and call it (`run SECTOR [N]` still works) |
+| `ls [-l] [PATH]` | the entries of a directory (the working directory by default) or one file; `-l` adds flags, size and date |
+| `cat PATH` | show a file as text (unprintable bytes are dots) |
+| `save PATH ADDR LEN` | store `LEN` bytes of RAM as a file, replacing one of that name (it keeps its created time and flags) |
+| `append PATH ADDR LEN` | add `LEN` bytes of RAM to the end of a file |
+| `rm PATH`, `rmdir PATH`, `mkdir PATH` | delete a file, delete an empty directory, make a directory |
+| `mv FROM TO` | rename or move a file or directory (into `TO` if that is a directory) |
+| `chmod PATH +x\|-x\|+w\|-w` | executable or not; writable or read-only |
+| `cd [PATH]`, `pwd` | change (to `/` with no path) or show the working directory |
+| `df` | free sectors |
+| `fsck` | check the whole file system and report what is wrong (it repairs nothing: use the host's `check --fix`) |
+| `clock [SECONDS]` | fix the time that files get (0 goes back to the machine's clock); for making identical disks |
+| `mkfs` | format the disk. **Erases every file** |
+| `run PATH` | load an **executable** file at `0x8000` and call it (`run SECTOR [N]` still works) |
 
 ```
-> ls
-user_hello      46 bytes  sector 3
-124 sectors free
+> ls -l
+d--          - 2026-12-25 19:51 docs/
+-x-         46 2026-12-25 19:50 user_hello
 > run user_hello
 hello from the disk!
+> cd docs
+> pwd
+/docs
 ```
-A name wins over a number that looks like it: if a file is called `abc`, `run abc` runs it, and
-`run 0xabc` is the sector. Every command reads the superblock and directory afresh, so a disk
-changed from the host while the monitor waits is never seen through a stale copy.
+`run` refuses a file that is not executable (`chmod PATH +x` first) and a directory. A name wins over a
+number that looks like it: if a file is called `abc`, `run abc` runs it, and `run 0xabc` is the sector.
+Every command mounts again first, so a disk changed from the host while the monitor waits is never
+seen through a stale copy, and a working directory that has been deleted or moved away is noticed
+(the monitor says so and goes back to `/`). `fsck` puts its bitmap (one bit per sector) at `0x8000`.
 
 **From a program.** Include `lib/macros.asm`, `lib/disk.asm` and `lib/fs.asm`, then `call fs_mount`
-before the others. Each takes its arguments in `r1`... and returns a status in `r1` (`FSE_OK` is 0;
-`FSE_NOFS`, `FSE_DAMAGED`, `FSE_NOFILE`, `FSE_FULL`, `FSE_DIRFULL`, `FSE_NAME`, `FSE_SIZE`, `FSE_DISK`
-otherwise). They never print, so the caller decides what to say.
+before the others. Each routine takes its arguments in `r1`... and returns a status in `r1` (`FSE_OK` is
+0; see the `FSE_*` constants at the top of `lib/fs.asm`), keeps `r10`-`r13` when it succeeds, and never
+prints, so the caller decides what to say. Paths may be relative: `fs_cwd` holds the working directory's
+first sector (0 is the root), and the caller keeps it. `fs_fixed_time`, if not 0, replaces the clock.
 
 | Routine | In | Does |
 |---|---|---|
-| `fs_mount` | | read and check the superblock and directory |
-| `fs_find` | `r1` name | the entry's address in `r1`, or 0 (not a status) |
-| `fs_read` | `r1` entry, `r2` address | the file's sectors into RAM (whole sectors, so up to 511 bytes past the end) |
-| `fs_create` | `r1` name, `r2` address, `r3` size | create or replace a file |
-| `fs_remove` | `r1` entry | delete it |
-| `fs_free` | | free sectors in `r1` (not a status) |
-| `fs_mkfs` | `r1` directory sectors | format, using the whole disk |
+| `fs_mount` | | read and check the superblock |
+| `fs_mkfs` | | format, using the whole disk |
+| `fs_stat` / `fs_open` | `r1` path | the entry into `FS_ENT` (`0x7800`): name at +0, first sector +32, flags +36, size +40, mtime +48, ctime +56. `fs_open` insists on a file |
+| `fs_load` | `r1` address | the file `fs_open` found, into RAM (whole sectors, so up to 511 bytes past the end) |
+| `fs_ls_start`, `fs_ls_next` | | list the directory `fs_stat` found: `fs_ls_next` gives the next entry's address in `r2`, or 0 |
+| `fs_create` | `r1` path, `r2` address, `r3` size, `r4` flags to add (`FSF_EXEC`) | create or replace a file |
+| `fs_append` | `r1` path, `r2` address, `r3` size | add to a file |
+| `fs_remove`, `fs_rmdir`, `fs_mkdir` | `r1` path | |
+| `fs_rename` | `r1` from, `r2` to | rename or move |
+| `fs_chmod` | `r1` path, `r2` flags to set, `r3` to clear | |
+| `fs_chdir` | `r1` path | set `fs_cwd` |
+| `fs_pwd` | `r1` directory sector (0 = root) | `r2` = its path as a string at `FS_PATH`; fails if the directory is no longer where its `..` chain says |
+| `fs_df` | | `r2` = free sectors |
+| `fs_fsck` | `r1` report routine, `r2` bitmap address, `r3` end of usable RAM | in `lib/fsck.asm`; see there |
 
-An entry is 32 bytes in the directory copy at `FS_DIR` (`0x7400`): name at +0, first sector at +16,
-size at +24. The library keeps its buffers at `0x7000` to `0x7bff`, below where `run` loads programs.
+The library keeps its buffers at `0x7000` to `0x7bff`, below where `run` loads programs.
 
 ## Monitor
-`examples/monitor.asm` is a command line written in vcomp assembly, about 5 KB: look at memory, poke
+`examples/monitor.asm` is a command line written in vcomp assembly, about 15 KB: look at memory, poke
 bytes, move sectors to and from the disk, keep files on it (see "File system"), and run programs. It is the first program that
 uses the keyboard, console, PIT, faults and disk together.
 
@@ -366,7 +388,7 @@ uses the keyboard, console, PIT, faults and disk together.
 vcomp run examples/monitor.asm --disk demo.img --disk-size 64K     # or: vcomp tui ... --run
 ```
 
-Numbers are hex (a `0x` prefix is optional); `#` makes one decimal, so `d #8192` and `d 2000` are
+Numbers are hex (a `0x` prefix is optional); `#` makes one decimal, so `d #20480` and `d 5000` are
 the same address.
 
 | Command | |
@@ -376,7 +398,7 @@ the same address.
 | `read SECTOR ADDR [N]` (`r`) | disk to RAM, `N` sectors (default 1) |
 | `write SECTOR ADDR [N]` (`w`) | RAM to disk |
 | `run SECTOR [N]` | load `N` sectors at `0x8000` and call it |
-| `run NAME` | the same for a file (see "File system"), as are `ls`, `cat`, `save`, `rm` and `mkfs` |
+| `run PATH` | the same for an executable file; the file commands (`ls`, `cat`, `save`, `mkdir`, `cd`, ...) are under "File system" |
 | `go ADDR` (`g`) | call the code at `ADDR` |
 | `info` (`i`) | RAM size, disk size, where programs load |
 | `help` (`?`), `quit [CODE]` (`q`) | |
@@ -401,7 +423,7 @@ the same address.
   ```
   A program longer than one sector needs its sector count: `run 1 2`. With the file system you skip
   the sector arithmetic: `vcomp fs put demo.img examples/user_hello.asm`, then `run user_hello`. You can
-  also build programs from inside the monitor with `poke`, and keep them with `save`.
+  also build programs from inside the monitor with `poke`, keep them with `save` and make them runnable with `chmod PATH +x`.
 - **How it waits for keys.** `wfi` sleeps until the next interrupt, and the monitor keeps the PIT
   ticking every 10 ms, checking the keyboard on each wake-up. An idle monitor uses almost no CPU, and
   there is no window between "no key yet" and "go to sleep" where a key could be missed (the
@@ -410,7 +432,7 @@ the same address.
   `console.asm`, `disk.asm`, `fs.asm` and `macros.asm` libraries from `examples/lib`.
 
 ## Forth
-`examples/forth.asm` is a compiling Forth written in vcomp assembly (about 12 KB, 150 words). You type
+`examples/forth.asm` is a compiling Forth written in vcomp assembly (about 17 KB, 150 words). You type
 at it like the monitor, and it turns each `: name ... ;` into real vcomp machine code, not a list of
 addresses to interpret:
 
@@ -442,7 +464,7 @@ INCLUDE BYE ABORT TIMEMS`. `examples/forth/prelude.fs` is Forth source the kerne
 when it starts, so it is made of the same machine code as your own words: `NIP TUCK 2DUP 2DROP 2SWAP 2OVER ABS
 MIN MAX WITHIN */ 2@ 2! ERASE VARIABLE CONSTANT HEX DECIMAL SPACE SPACES .S ? CASE OF ENDOF ENDCASE DUMP`.
 
-**`INCLUDE name`** reads a file from the disk (see "File system") and interprets it; files can include
+**`INCLUDE path`** reads a file from the disk (see "File system") and interprets it; files can include
 files. `vcomp fs put demo.img examples/forth/primes.fs`, then `include primes.fs` and `60 primes`.
 `examples/forth/fizzbuzz.fs` and `primes.fs` are small programs to load that way.
 

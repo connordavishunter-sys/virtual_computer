@@ -14,7 +14,7 @@ USAGE:
   vcomp tui <prog.asm|prog.bin> [--ram SIZE] [--break LOC]... [--max-steps N] [--run]
   vcomp asm <prog.asm> [-o out.bin] [--symbols] [--strip]
   vcomp disasm <prog.bin> [--base ADDR]   (default base 0x100)
-  vcomp fs <mkfs|ls|put|get|rm|check> <image> ...   files on a disk image (see FS below)
+  vcomp fs <command> <image> ...   files and directories on a disk image (see FS below)
 
 RUN OPTIONS:
   --ram SIZE         RAM size, e.g. 64K, 16M, 1G (default 1M)
@@ -32,14 +32,20 @@ RUN OPTIONS:
   --restore FILE     start from a snapshot (still needs the program, for its labels)
   --save FILE        write a snapshot when the run ends (including at --max-steps)
 
-FS: a tiny file system on a disk image; the monitor reads and writes the same one.
-  vcomp fs mkfs IMAGE [--size SIZE] [--dir N]   format (--size creates the image; N directory sectors, 1-4, default 2)
-  vcomp fs ls IMAGE                             list files
-  vcomp fs put IMAGE FILE [NAME]                add or replace a file (a .asm file is assembled for the monitor's
-                                                load address, 0x8000, and named after itself)
-  vcomp fs get IMAGE NAME [OUT]                 copy a file out (OUT defaults to NAME; - is stdout)
-  vcomp fs rm IMAGE NAME                        delete a file
-  vcomp fs check IMAGE                          verify the directory
+FS: the version 2 file system (docs/vcfs2.md): directories, growable files, times, crash-safe writes.
+  vcomp fs mkfs IMAGE [--size SIZE]    format, using the whole disk (--size creates the image)
+  vcomp fs ls [-l] [-R] IMAGE [PATH]   list a directory (-l: flags, size, modified time; -R: recurse)
+  vcomp fs put IMAGE FILE [PATH]       add or replace a file; a .asm file is assembled for the monitor's
+                                       load address, 0x8000, named after itself, and made executable
+  vcomp fs get IMAGE PATH [OUT]        copy a file out (OUT defaults to its name; - is stdout)
+  vcomp fs append IMAGE PATH FILE      add FILE's bytes to the end of a file
+  vcomp fs mkdir|rmdir|rm|touch IMAGE PATH
+  vcomp fs mv IMAGE FROM TO            rename or move (into TO if it is a directory)
+  vcomp fs chmod IMAGE +x|-x|+w|-w PATH   executable / read-only (-w makes read-only)
+  vcomp fs df IMAGE                    free space
+  vcomp fs check IMAGE [--fix]         check the whole disk; --fix repairs what a crash can leave
+  vcomp fs upgrade OLD NEW [--size SIZE] [--exec NAME]...   copy a version 1 disk into a new version 2 image
+  Paths use / and may contain . and ..; they start at the root.
 
 TUI: a full-screen view of console, registers, disassembly, memory and the framebuffer. It starts
 paused at the entry point (--run starts it running). Tab switches between the guest console and
@@ -189,18 +195,66 @@ fn cmd_disasm(args: &[String]) -> Result<i32, String> {
 /// The address `run` loads programs at; `fs put` warns about a program built for another.
 const USER_BASE: u64 = 0x8000;
 
+const FS_COMMANDS: &str =
+    "mkfs, ls, put, get, append, rm, rmdir, mkdir, mv, chmod, touch, df, check or upgrade";
+
+/// One line of `ls -l`: `dxr size modified name`.
+fn fs_long_line(e: &vcomp::fs::Entry) -> String {
+    let flags = format!(
+        "{}{}{}",
+        if e.is_dir() { 'd' } else { '-' },
+        if e.is_exec() { 'x' } else { '-' },
+        if e.is_readonly() { 'r' } else { '-' }
+    );
+    let size = if e.is_dir() { "-".to_string() } else { e.size.to_string() };
+    format!("{flags} {size:>10} {} {}{}", vcomp::fs::format_time(e.mtime), e.name, if e.is_dir() { "/" } else { "" })
+}
+
+fn fs_list(
+    fs: &mut vcomp::fs::Fs,
+    path: &str,
+    long: bool,
+    recursive: bool,
+    header: bool,
+) -> Result<(), vcomp::fs::FsError> {
+    let root = fs.root();
+    let entries = fs.list(path, root)?;
+    if header {
+        println!("{path}:");
+    }
+    for e in &entries {
+        if long {
+            println!("{}", fs_long_line(e));
+        } else {
+            println!("{}{}", e.name, if e.is_dir() { "/" } else { "" });
+        }
+    }
+    if recursive {
+        for e in entries.iter().filter(|e| e.is_dir()) {
+            println!();
+            let sub = format!("{}/{}", path.trim_end_matches('/'), e.name);
+            fs_list(fs, &sub, long, true, true)?;
+        }
+    }
+    Ok(())
+}
+
 fn cmd_fs(args: &[String]) -> Result<i32, String> {
-    use vcomp::fs::{Fs, DEFAULT_DIR_SECTORS};
-    let sub = args.first().map(String::as_str).ok_or("fs needs a command: mkfs, ls, put, get, rm or check")?;
+    use vcomp::fs::{self as vfs, Fs, F_EXEC, F_RO};
+    let sub = args.first().map(String::as_str).ok_or_else(|| format!("fs needs a command: {FS_COMMANDS}"))?;
     let mut it = args[1..].iter();
-    let (mut pos, mut size, mut dir) = (Vec::new(), None, DEFAULT_DIR_SECTORS);
+    let (mut pos, mut size, mut long, mut recursive, mut fix) = (Vec::new(), None, false, false, false);
+    let mut exec: Vec<String> = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--size" if sub == "mkfs" => size = Some(parse_bytes(it.next().ok_or("--size needs a size")?)?),
-            "--dir" if sub == "mkfs" => {
-                let v = it.next().ok_or("--dir needs a number")?;
-                dir = v.parse().map_err(|_| format!("invalid directory size '{v}'"))?;
+            "--size" if sub == "mkfs" || sub == "upgrade" => {
+                size = Some(parse_bytes(it.next().ok_or("--size needs a size")?)?)
             }
+            "--exec" if sub == "upgrade" => exec.push(it.next().ok_or("--exec needs a file name")?.clone()),
+            "-l" if sub == "ls" => long = true,
+            "-R" if sub == "ls" => recursive = true,
+            "--fix" if sub == "check" => fix = true,
+            "-x" | "-w" if sub == "chmod" => pos.push(a.clone()),
             "-" => pos.push(a.clone()),
             s if s.starts_with('-') => return Err(format!("unknown option '{s}'")),
             _ => pos.push(a.clone()),
@@ -210,7 +264,7 @@ fn cmd_fs(args: &[String]) -> Result<i32, String> {
     let need = |n: usize, what: &str| -> Result<(), String> {
         if pos.len() == n { Ok(()) } else { Err(format!("usage: vcomp fs {sub} IMAGE{what}")) }
     };
-    let fserr = |e: vcomp::fs::FsError| format!("{image}: {e}");
+    let fserr = |e: vfs::FsError| format!("{image}: {e}");
     let open_image = |path: &str| -> Result<FileDisk, String> {
         if !std::path::Path::new(path).exists() {
             return Err(format!("{path}: no such disk image (make one with `vcomp fs mkfs {path} --size SIZE`)"));
@@ -219,33 +273,41 @@ fn cmd_fs(args: &[String]) -> Result<i32, String> {
     };
     match sub {
         "mkfs" => {
-            need(1, " [--size SIZE] [--dir N]")?;
+            need(1, " [--size SIZE]")?;
             let mut disk = FileDisk::open_or_create(&image, size)?;
-            Fs::mkfs(&mut disk, dir).map_err(fserr)?;
+            Fs::mkfs(&mut disk).map_err(fserr)?;
             let fs = Fs::mount(&mut disk).map_err(fserr)?;
             println!(
-                "formatted {image}: {} sectors, {} directory sector(s) ({} files), {} free",
+                "formatted {image}: {} sectors, {} FAT sector(s), {} free",
                 fs.total_sectors(),
-                fs.dir_sectors(),
-                fs.dir_sectors() * 16,
+                fs.fat_sectors(),
                 fs.free_sectors()
             );
         }
         "ls" => {
-            need(1, "")?;
-            let mut disk = open_image(&image)?;
-            let fs = Fs::mount(&mut disk).map_err(fserr)?;
-            for e in fs.files() {
-                println!("{:<16} {:>8} bytes  sector {}", e.name, e.size, e.start);
+            if pos.len() > 2 {
+                return Err("usage: vcomp fs ls [-l] [-R] IMAGE [PATH]".to_string());
             }
-            println!("{} file(s), {} of {} sectors free", fs.files().count(), fs.free_sectors(), fs.total_sectors());
+            let path = pos.get(1).map(String::as_str).unwrap_or("/");
+            let mut disk = open_image(&image)?;
+            let mut fs = Fs::mount(&mut disk).map_err(fserr)?;
+            let root = fs.root();
+            let e = fs.stat(path, root).map_err(fserr)?;
+            if e.is_dir() {
+                fs_list(&mut fs, path, long, recursive, recursive).map_err(fserr)?;
+            } else if long {
+                println!("{}", fs_long_line(&e));
+            } else {
+                println!("{}", e.name);
+            }
         }
         "put" => {
             if pos.len() < 2 || pos.len() > 3 {
-                return Err("usage: vcomp fs put IMAGE FILE [NAME]".to_string());
+                return Err("usage: vcomp fs put IMAGE FILE [PATH]".to_string());
             }
             let file = &pos[1];
-            let (data, default_name) = if file.ends_with(".asm") || file.ends_with(".s") {
+            let is_asm = file.ends_with(".asm") || file.ends_with(".s");
+            let (data, default_name) = if is_asm {
                 let a = asm::assemble_file(file).map_err(|e| format!("{file}: {e}"))?;
                 if a.origin != USER_BASE {
                     eprintln!(
@@ -260,47 +322,131 @@ fn cmd_fs(args: &[String]) -> Result<i32, String> {
                 let base = std::path::Path::new(file).file_name().and_then(|s| s.to_str()).unwrap_or(file);
                 (std::fs::read(file).map_err(|e| format!("{file}: {e}"))?, base.to_string())
             };
-            let name = pos.get(2).cloned().unwrap_or(default_name);
+            let mut dest = pos.get(2).cloned().unwrap_or(default_name.clone());
             let mut disk = open_image(&image)?;
             let mut fs = Fs::mount(&mut disk).map_err(fserr)?;
-            fs.write(&name, &data).map_err(fserr)?;
-            let e = fs.find(&name).expect("just written");
-            println!("{name}: {} bytes, sector {}", e.size, e.start);
+            let root = fs.root();
+            if fs.stat(&dest, root).is_ok_and(|e| e.is_dir()) {
+                dest = format!("{}/{}", dest.trim_end_matches('/'), default_name);
+            }
+            fs.write_as(&dest, root, &data, if is_asm { F_EXEC } else { 0 }).map_err(fserr)?;
+            let e = fs.stat(&dest, root).map_err(fserr)?;
+            println!("{dest}: {} bytes{}", e.size, if is_asm { " (executable)" } else { "" });
         }
         "get" => {
             if pos.len() < 2 || pos.len() > 3 {
-                return Err("usage: vcomp fs get IMAGE NAME [OUT]".to_string());
+                return Err("usage: vcomp fs get IMAGE PATH [OUT]".to_string());
             }
             let mut disk = open_image(&image)?;
-            let data = Fs::mount(&mut disk).map_err(fserr)?.read(&pos[1]).map_err(fserr)?;
+            let mut fs = Fs::mount(&mut disk).map_err(fserr)?;
+            let root = fs.root();
+            let data = fs.read(&pos[1], root).map_err(fserr)?;
             match pos.get(2).map(String::as_str) {
                 Some("-") => io::stdout().write_all(&data).map_err(|e| e.to_string())?,
                 out => {
-                    let out = out.unwrap_or(&pos[1]);
+                    let base = pos[1].rsplit('/').next().unwrap_or(&pos[1]);
+                    let out = out.unwrap_or(base);
                     std::fs::write(out, &data).map_err(|e| format!("{out}: {e}"))?;
                     eprintln!("wrote {} bytes to {out}", data.len());
                 }
             }
         }
-        "rm" => {
-            need(2, " NAME")?;
+        "append" => {
+            need(3, " PATH FILE")?;
+            let data = std::fs::read(&pos[2]).map_err(|e| format!("{}: {e}", pos[2]))?;
             let mut disk = open_image(&image)?;
-            Fs::mount(&mut disk).map_err(fserr)?.remove(&pos[1]).map_err(fserr)?;
+            let mut fs = Fs::mount(&mut disk).map_err(fserr)?;
+            let root = fs.root();
+            fs.append(&pos[1], root, &data).map_err(fserr)?;
+            println!("{}: {} bytes now", pos[1], fs.stat(&pos[1], root).map_err(fserr)?.size);
         }
-        "check" => {
+        "rm" | "rmdir" | "mkdir" | "touch" => {
+            need(2, " PATH")?;
+            let mut disk = open_image(&image)?;
+            let mut fs = Fs::mount(&mut disk).map_err(fserr)?;
+            let root = fs.root();
+            match sub {
+                "rm" => fs.remove(&pos[1], root),
+                "rmdir" => fs.rmdir(&pos[1], root),
+                "mkdir" => fs.mkdir(&pos[1], root),
+                _ => fs.touch(&pos[1], root),
+            }
+            .map_err(fserr)?;
+        }
+        "mv" => {
+            need(3, " FROM TO")?;
+            let mut disk = open_image(&image)?;
+            let mut fs = Fs::mount(&mut disk).map_err(fserr)?;
+            let root = fs.root();
+            fs.rename(&pos[1], &pos[2], root).map_err(fserr)?;
+        }
+        "chmod" => {
+            need(3, " +x|-x|+w|-w PATH")?;
+            let (set, clear) = match pos[1].as_str() {
+                "+x" => (F_EXEC, 0),
+                "-x" => (0, F_EXEC),
+                "+w" => (0, F_RO),
+                "-w" => (F_RO, 0),
+                m => return Err(format!("unknown mode '{m}' (+x -x +w -w)")),
+            };
+            let mut disk = open_image(&image)?;
+            let mut fs = Fs::mount(&mut disk).map_err(fserr)?;
+            let root = fs.root();
+            fs.chmod(&pos[2], root, set, clear).map_err(fserr)?;
+        }
+        "df" => {
             need(1, "")?;
             let mut disk = open_image(&image)?;
             let fs = Fs::mount(&mut disk).map_err(fserr)?;
-            let problems = fs.check();
-            for p in &problems {
-                println!("{p}");
+            let (total, free) = (fs.total_sectors(), fs.free_sectors());
+            println!("{total} sectors: {} for the file system itself, {} used, {free} free", fs.fat_sectors() + 1, total - free - fs.fat_sectors() - 1);
+            println!("{} bytes free", free * vfs::SECTOR);
+        }
+        "check" => {
+            need(1, " [--fix]")?;
+            let mut disk = open_image(&image)?;
+            let mut fs = Fs::mount(&mut disk).map_err(fserr)?;
+            let rep = fs.fsck(fix).map_err(fserr)?;
+            for f in &rep.findings {
+                println!("{}{}", if fix { "fixed: " } else { "" }, f.msg);
             }
-            if !problems.is_empty() {
+            if fix {
+                let again = fs.fsck(false).map_err(fserr)?;
+                for f in &again.findings {
+                    println!("still wrong: {}", f.msg);
+                }
+                if !again.findings.is_empty() {
+                    return Ok(1);
+                }
+            } else if !rep.findings.is_empty() {
                 return Ok(1);
             }
-            println!("ok: {} file(s), {} sectors free", fs.files().count(), fs.free_sectors());
+            println!(
+                "ok: {} file(s), {} director{}, {} sectors free",
+                rep.files,
+                rep.dirs,
+                if rep.dirs == 1 { "y" } else { "ies" },
+                fs.free_sectors()
+            );
         }
-        other => return Err(format!("unknown fs command '{other}' (mkfs, ls, put, get, rm, check)")),
+        "upgrade" => {
+            need(2, " NEW [--size SIZE] [--exec NAME]...")?;
+            let new = &pos[1];
+            if std::path::Path::new(new).exists() {
+                return Err(format!("{new} already exists (upgrade writes a new image and never overwrites one)"));
+            }
+            let mut old = open_image(&image)?;
+            let bytes = size.unwrap_or(vcomp::disk::Storage::len(&old));
+            let mut newdisk = FileDisk::create(new, bytes)?;
+            match vfs::upgrade(&mut old, &mut newdisk, &exec, None) {
+                Ok(n) => println!("copied {n} file(s) from {image} to {new}"),
+                Err(e) => {
+                    let _ = std::fs::remove_file(new);
+                    return Err(format!("{image}: {e}"));
+                }
+            }
+        }
+        other => return Err(format!("unknown fs command '{other}' ({FS_COMMANDS})")),
     }
     Ok(0)
 }

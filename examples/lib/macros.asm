@@ -118,3 +118,14 @@ str\@:  .string \text
         li      r1, \code
         st64    [r0 + SYS_EXIT], r1
         .endm
+
+; ---- variables in memory
+; ldv r, var: r = the 64-bit variable `var`.  stv var, r: var = r (clobbers r9)
+        .macro  ldv r, var
+        li      \r, \var
+        ld64    \r, [\r]
+        .endm
+        .macro  stv var, r
+        li      r9, \var
+        st64    [r9], \r
+        .endm

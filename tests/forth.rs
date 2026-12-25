@@ -549,11 +549,12 @@ fn abort_and_bye() {
 
 fn disk_with(files: &[(&str, &str)]) -> Vec<u8> {
     let mut d = Shared(Rc::new(RefCell::new(vec![0u8; 256 * 512])));
-    Fs::mkfs(&mut d, 2).unwrap();
+    Fs::mkfs(&mut d).unwrap();
     {
         let mut fs = Fs::mount(&mut d).unwrap();
+        let root = fs.root();
         for (n, c) in files {
-            fs.write(n, c.as_bytes()).unwrap();
+            fs.write(n, root, c.as_bytes()).unwrap();
         }
     }
     let v = d.0.borrow().clone();
@@ -586,6 +587,25 @@ fn include_is_case_insensitive_about_keywords_and_handles_nesting() {
         &["include main.fs", "both ."],
     );
     assert!(t.ends_with("42  ok\n"), "{t}");
+}
+
+#[test]
+fn include_takes_a_path_through_directories() {
+    let mut d = Shared(Rc::new(RefCell::new(vec![0u8; 256 * 512])));
+    Fs::mkfs(&mut d).unwrap();
+    {
+        let mut fs = Fs::mount(&mut d).unwrap();
+        let root = fs.root();
+        fs.mkdir("lib", root).unwrap();
+        fs.mkdir("lib/deep", root).unwrap();
+        fs.write("lib/deep/answer.fs", root, b": answer 42 ;\n").unwrap();
+        fs.write("lib/top.fs", root, b"include lib/deep/answer.fs\n: twice answer 2 * ;\n").unwrap();
+    }
+    let v = d.0.borrow().clone();
+    let r = run_with("include /lib/top.fs\ntwice .\ninclude lib/deep\ninclude lib/nothing.fs\n", Some(v));
+    assert_eq!(r.result, Ok(0), "{}", r.out);
+    assert!(r.out.contains("84  ok\n"), "{}", r.out);
+    assert!(r.out.contains("that is a directory\n") && r.out.contains("no such file\n"), "{}", r.out);
 }
 
 #[test]
