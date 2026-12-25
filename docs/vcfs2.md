@@ -1,7 +1,8 @@
 # VCFS v2: design
 
-Status: **built, host and guest**: `src/fs.rs`, `vcomp fs` (tests: `tests/vcfs2.rs`, `tests/vcfs2_cli.rs`), and the guest
-library `examples/lib/fs.asm` with the monitor and the Forth's `INCLUDE` (tests: `tests/fs.rs`). The legacy
+Status: **built on the host**: `src/fs.rs`, `vcomp fs` (tests: `tests/vcfs2.rs`, `tests/vcfs2_cli.rs`). The guest
+library `examples/lib/fs.asm`, the monitor and the Forth's `INCLUDE` were built for the machine's first instruction set and now live in
+`legacy/` (with `legacy/tests/fs.rs`), waiting to be ported to RISC-V; where this document says `examples/...`, read `legacy/examples/...`. The legacy
 version 1 library stays as `src/fs1.rs`, only so that `upgrade` and the tests can read and make version 1 disks.
 Revision 3: 32-bit FAT, on-disk `..`, `run` requires the executable flag, 31-character names (64-byte entries).
 

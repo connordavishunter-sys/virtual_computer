@@ -1,0 +1,55 @@
+misa: 0x8000000000141101
+mvendorid: 0x0
+marchid: 0x0
+mimpid: 0x0
+mhartid: 0x0
+mstatus reset: 0xa00000000
+mstatus ones: 0xa007e19aa
+sstatus ones: 0x2000c0122
+mstatus zero: 0xa00000000
+mstatus mpp=2: 0xa00000000
+mstatus mpp=1: 0xa00000800
+mstatus after sstatus ones: 0xa000c0122
+medeleg ones: 0xb3ff
+mideleg ones: 0x222
+mie ones: 0xaaa
+mip ones: 0x222
+mip zero: 0x0
+mtvec 3: 0x80000040
+mtvec 1: 0x80000001
+mtvec 2: 0x80000001
+mepc 7: 0x80000004
+mepc ones: 0xfffffffffffffffc
+sepc 7: 0x80000004
+mcause ones: 0xffffffffffffffff
+mtval: 0x1234
+scause: 0x4d
+stval: 0x4e
+sscratch: 0x4f
+mcounteren ones: 0x7
+scounteren ones: 0x7
+satp sv39: 0x8000000000012345
+satp sv48 (unsupported): 0x8000000000012345
+satp mode 1: 0x8000000000012345
+satp bare: 0x0
+pmpcfg0: 0x1f1f
+pmpaddr0: 0x20000fff
+sie, nothing delegated: 0x0
+sie, all delegated: 0x222
+mie after sie=0: 0x888
+mie after sie=ones: 0xaaa
+mip: 0x222
+sip: 0x222
+mip after sip=0: 0x220
+read-only csr with csrrs x0: 0x0
+write to mhartid traps: 0x1
+  cause: 0x2
+csrs x0 on mhartid does not trap: 0x1
+csrsi 0 on mhartid does not trap: 0x1
+csrsi 1 on mhartid traps: 0x2
+unknown csr traps: 0x1
+  cause: 0x2
+cycle advances: 0x1
+instret advances: 0x1
+time readable: 0x1
+mcycle: 0x1

@@ -1,0 +1,38 @@
+-- machine software interrupt
+MIE clear: handled: 0x0
+mip.MSIP: 0x1
+MIE set: [0x3]
+trap: cause 0x8000000000000003 epc 0x80000418 tval 0x0 status 0xa00001880
+mstatus (MIE, MPIE, MPP): 0x88
+mip.MSIP after: 0x0
+-- machine timer interrupt
+timer: [0x7]
+mip.MTIP after: 0x0
+timer already due: [0x7]
+mtimecmp reads back: 0xffffffffffffffff
+-- priority
+mip: 0x88
+both pending: [0x3 0x7]
+-- mie masks
+handled with mie clear: 0x0
+mip.MSIP: 0x1
+after enabling: [0x3]
+-- wfi
+mip.MTIP after wfi (interrupts disabled): 0x1
+nothing handled: 0x0
+then taken: [0x7]
+-- delegated to S-mode
+sip: 0x2
+S-mode, SIE clear: handled: 0x0
+S-mode, MSIP with MIE clear: handled: 0x0
+S-mode run returns: 0x0
+sip still pending: 0x2
+S-mode sees interrupt: 0x2
+S-mode run returns: 0x0
+delegated SSI: [0x3 0x1]
+S trap: cause 0x8000000000000001 epc 0x80000dc0 tval 0x0 status 0x200000120
+sstatus (SPP, SIE, SPIE): 0x22
+mip.SSIP after: 0x0
+-- interrupts from U-mode with SIE clear
+S-mode sees interrupt: 0x1
+delegated SSI in U-mode: [0x1]

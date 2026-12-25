@@ -10,7 +10,7 @@
 //! passed on the device's [`Clock`]. Playing a sample means taking the next note from a ring when
 //! the last one ends, which is how the guest sees free space grow.
 
-use crate::isa::{
+use crate::platform::{
     AUDIO_CHANNELS, AUDIO_FREQ_MASK, AUDIO_RING_NOTES, AUDIO_SAMPLE_RATE, AUDIO_SQUARE, AUDIO_SAW,
     AUDIO_TRIANGLE,
 };

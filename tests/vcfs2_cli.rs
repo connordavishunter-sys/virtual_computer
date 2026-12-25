@@ -28,10 +28,9 @@ fn make_v1(path: &std::path::Path, size: u64, files: &[(&str, Vec<u8>)]) {
     }
 }
 
-/// examples/user_hello.asm as `run` loads it: the bytes from its origin on.
+/// Stand-in for a small program: 46 bytes of anything.
 fn hello() -> Vec<u8> {
-    let a = vcomp::asm::assemble_file(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/user_hello.asm")).unwrap();
-    a.image[(a.origin - vcomp::isa::LOAD_ADDR) as usize..].to_vec()
+    (0..46u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect()
 }
 
 fn tmp(name: &str) -> PathBuf {
@@ -56,7 +55,9 @@ fn the_whole_cycle() {
     ok(&["fs", "mkdir", i, "/docs"]);
     ok(&["fs", "mkdir", i, "/docs/old"]);
     assert!(ok(&["fs", "put", i, n, "/docs/milk.txt"]).contains("/docs/milk.txt: 18 bytes"));
-    let s = ok(&["fs", "put", i, "examples/user_hello.asm"]);
+    let prog = dir.join("user_hello");
+    std::fs::write(&prog, hello()).unwrap();
+    let s = ok(&["fs", "put", i, prog.to_str().unwrap(), "-x"]);
     assert!(s.contains("user_hello: 46 bytes (executable)"), "{s}");
     assert!(ok(&["fs", "put", i, n, "/docs"]).contains("/docs/notes.txt"), "a directory as the destination");
 
@@ -122,9 +123,6 @@ fn mistakes_are_explained() {
         assert!(!o.status.success() && err(&o).contains(want), "{args:?}: {}", err(&o));
     }
     assert!(!vcomp(&["fs"]).status.success());
-    // a program built for the wrong address gets a warning but is stored
-    let o = vcomp(&["fs", "put", i, "examples/hello.asm"]);
-    assert!(o.status.success() && err(&o).contains("0x8000"), "{}", err(&o));
     // a version 1 disk is recognised
     let old = tmp("v1.img");
     let _ = std::fs::remove_file(&old);

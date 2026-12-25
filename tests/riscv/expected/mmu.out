@@ -1,0 +1,186 @@
+-- every flag combination: for S (sum,mxr = 00 01 10 11) and U (mxr = 0 1): load store fetch
+pte 00: PPP PPP PPP PPP PPP PPP
+pte 01: PPP PPP PPP PPP PPP PPP
+pte 02: PPP PPP PPP PPP PPP PPP
+pte 03: .PP .PP .PP .PP PPP PPP
+pte 04: PPP PPP PPP PPP PPP PPP
+pte 05: PPP PPP PPP PPP PPP PPP
+pte 06: PPP PPP PPP PPP PPP PPP
+pte 07: ..P ..P ..P ..P PPP PPP
+pte 08: PPP PPP PPP PPP PPP PPP
+pte 09: PP. .P. PP. .P. PPP PPP
+pte 0a: PPP PPP PPP PPP PPP PPP
+pte 0b: .P. .P. .P. .P. PPP PPP
+pte 0c: PPP PPP PPP PPP PPP PPP
+pte 0d: PPP PPP PPP PPP PPP PPP
+pte 0e: PPP PPP PPP PPP PPP PPP
+pte 0f: ... ... ... ... PPP PPP
+pte 10: PPP PPP PPP PPP PPP PPP
+pte 11: PPP PPP PPP PPP PPP PPP
+pte 12: PPP PPP PPP PPP PPP PPP
+pte 13: PPP PPP .PP .PP .PP .PP
+pte 14: PPP PPP PPP PPP PPP PPP
+pte 15: PPP PPP PPP PPP PPP PPP
+pte 16: PPP PPP PPP PPP PPP PPP
+pte 17: PPP PPP ..P ..P ..P ..P
+pte 18: PPP PPP PPP PPP PPP PPP
+pte 19: PPP PPP PPP .PP PP. .P.
+pte 1a: PPP PPP PPP PPP PPP PPP
+pte 1b: PPP PPP .PP .PP .P. .P.
+pte 1c: PPP PPP PPP PPP PPP PPP
+pte 1d: PPP PPP PPP PPP PPP PPP
+pte 1e: PPP PPP PPP PPP PPP PPP
+pte 1f: PPP PPP ..P ..P ... ...
+pte 40: PPP PPP PPP PPP PPP PPP
+pte 41: PPP PPP PPP PPP PPP PPP
+pte 42: PPP PPP PPP PPP PPP PPP
+pte 43: .PP .PP .PP .PP PPP PPP
+pte 44: PPP PPP PPP PPP PPP PPP
+pte 45: PPP PPP PPP PPP PPP PPP
+pte 46: PPP PPP PPP PPP PPP PPP
+pte 47: ..P ..P ..P ..P PPP PPP
+pte 48: PPP PPP PPP PPP PPP PPP
+pte 49: PP. .P. PP. .P. PPP PPP
+pte 4a: PPP PPP PPP PPP PPP PPP
+pte 4b: .P. .P. .P. .P. PPP PPP
+pte 4c: PPP PPP PPP PPP PPP PPP
+pte 4d: PPP PPP PPP PPP PPP PPP
+pte 4e: PPP PPP PPP PPP PPP PPP
+pte 4f: ... ... ... ... PPP PPP
+pte 50: PPP PPP PPP PPP PPP PPP
+pte 51: PPP PPP PPP PPP PPP PPP
+pte 52: PPP PPP PPP PPP PPP PPP
+pte 53: PPP PPP .PP .PP .PP .PP
+pte 54: PPP PPP PPP PPP PPP PPP
+pte 55: PPP PPP PPP PPP PPP PPP
+pte 56: PPP PPP PPP PPP PPP PPP
+pte 57: PPP PPP ..P ..P ..P ..P
+pte 58: PPP PPP PPP PPP PPP PPP
+pte 59: PPP PPP PPP .PP PP. .P.
+pte 5a: PPP PPP PPP PPP PPP PPP
+pte 5b: PPP PPP .PP .PP .P. .P.
+pte 5c: PPP PPP PPP PPP PPP PPP
+pte 5d: PPP PPP PPP PPP PPP PPP
+pte 5e: PPP PPP PPP PPP PPP PPP
+pte 5f: PPP PPP ..P ..P ... ...
+pte 80: PPP PPP PPP PPP PPP PPP
+pte 81: PPP PPP PPP PPP PPP PPP
+pte 82: PPP PPP PPP PPP PPP PPP
+pte 83: .PP .PP .PP .PP PPP PPP
+pte 84: PPP PPP PPP PPP PPP PPP
+pte 85: PPP PPP PPP PPP PPP PPP
+pte 86: PPP PPP PPP PPP PPP PPP
+pte 87: ..P ..P ..P ..P PPP PPP
+pte 88: PPP PPP PPP PPP PPP PPP
+pte 89: PP. .P. PP. .P. PPP PPP
+pte 8a: PPP PPP PPP PPP PPP PPP
+pte 8b: .P. .P. .P. .P. PPP PPP
+pte 8c: PPP PPP PPP PPP PPP PPP
+pte 8d: PPP PPP PPP PPP PPP PPP
+pte 8e: PPP PPP PPP PPP PPP PPP
+pte 8f: ... ... ... ... PPP PPP
+pte 90: PPP PPP PPP PPP PPP PPP
+pte 91: PPP PPP PPP PPP PPP PPP
+pte 92: PPP PPP PPP PPP PPP PPP
+pte 93: PPP PPP .PP .PP .PP .PP
+pte 94: PPP PPP PPP PPP PPP PPP
+pte 95: PPP PPP PPP PPP PPP PPP
+pte 96: PPP PPP PPP PPP PPP PPP
+pte 97: PPP PPP ..P ..P ..P ..P
+pte 98: PPP PPP PPP PPP PPP PPP
+pte 99: PPP PPP PPP .PP PP. .P.
+pte 9a: PPP PPP PPP PPP PPP PPP
+pte 9b: PPP PPP .PP .PP .P. .P.
+pte 9c: PPP PPP PPP PPP PPP PPP
+pte 9d: PPP PPP PPP PPP PPP PPP
+pte 9e: PPP PPP PPP PPP PPP PPP
+pte 9f: PPP PPP ..P ..P ... ...
+pte c0: PPP PPP PPP PPP PPP PPP
+pte c1: PPP PPP PPP PPP PPP PPP
+pte c2: PPP PPP PPP PPP PPP PPP
+pte c3: .PP .PP .PP .PP PPP PPP
+pte c4: PPP PPP PPP PPP PPP PPP
+pte c5: PPP PPP PPP PPP PPP PPP
+pte c6: PPP PPP PPP PPP PPP PPP
+pte c7: ..P ..P ..P ..P PPP PPP
+pte c8: PPP PPP PPP PPP PPP PPP
+pte c9: PP. .P. PP. .P. PPP PPP
+pte ca: PPP PPP PPP PPP PPP PPP
+pte cb: .P. .P. .P. .P. PPP PPP
+pte cc: PPP PPP PPP PPP PPP PPP
+pte cd: PPP PPP PPP PPP PPP PPP
+pte ce: PPP PPP PPP PPP PPP PPP
+pte cf: ... ... ... ... PPP PPP
+pte d0: PPP PPP PPP PPP PPP PPP
+pte d1: PPP PPP PPP PPP PPP PPP
+pte d2: PPP PPP PPP PPP PPP PPP
+pte d3: PPP PPP .PP .PP .PP .PP
+pte d4: PPP PPP PPP PPP PPP PPP
+pte d5: PPP PPP PPP PPP PPP PPP
+pte d6: PPP PPP PPP PPP PPP PPP
+pte d7: PPP PPP ..P ..P ..P ..P
+pte d8: PPP PPP PPP PPP PPP PPP
+pte d9: PPP PPP PPP .PP PP. .P.
+pte da: PPP PPP PPP PPP PPP PPP
+pte db: PPP PPP .PP .PP .P. .P.
+pte dc: PPP PPP PPP PPP PPP PPP
+pte dd: PPP PPP PPP PPP PPP PPP
+pte de: PPP PPP PPP PPP PPP PPP
+pte df: PPP PPP ..P ..P ... ...
+-- accessed and dirty bits
+flags 03 kind 0 -> . pte 43
+flags 03 kind 1 -> P pte 03
+flags 03 kind 2 -> P pte 03
+flags 07 kind 0 -> . pte 47
+flags 07 kind 1 -> . pte c7
+flags 07 kind 2 -> P pte 07
+flags 47 kind 0 -> . pte 47
+flags 47 kind 1 -> . pte c7
+flags 47 kind 2 -> P pte 47
+flags c7 kind 0 -> . pte c7
+flags c7 kind 1 -> . pte c7
+flags c7 kind 2 -> P pte c7
+flags 0b kind 0 -> . pte 4b
+flags 0b kind 1 -> P pte 0b
+flags 0b kind 2 -> . pte 4b
+flags 09 kind 0 -> P pte 09
+flags 09 kind 1 -> P pte 09
+flags 09 kind 2 -> . pte 49
+flags 83 kind 0 -> . pte c3
+flags 83 kind 1 -> P pte 83
+flags 83 kind 2 -> P pte 83
+-- superpages, bad entries and faults
+4K page 0: 0x1111111111111111
+4K page 1: 0x2222222222222222
+2M page start: 0x4444444444444444
+2M page last 4K: 0x5555555555555555
+1G page (RAM again): 0x4444444444444444
+unmapped l0 entry: 0x100d tval 0x40002000
+unmapped l1 entry: 0x100d tval 0x40400000
+unmapped root entry: 0x100d tval 0x100000000
+non-canonical (bit 39 only): 0x100d tval 0x8000000000
+non-canonical (bit 63 only): 0x100d tval 0x8000000040000000
+canonical high half is unmapped: 0x100d tval 0xffffffc000000000
+access across two mapped pages: 0x2222222200000000
+access across into an unmapped page: 0x100d tval 0x40002ffc
+access across into an unmapped page (again): 0x100d tval 0x40001000
+misaligned 2M page: 0x100d tval 0x40200000
+misaligned 1G page: 0x100d tval 0xc0000000
+W without R: 0x100d tval 0x40002000
+pointer at the last level: 0x100d tval 0x40003000
+N bit set: 0x100d tval 0x40004000
+PBMT bits set: 0x100d tval 0x40005000
+reserved bit set: 0x100d tval 0x40006000
+page backed by nothing: 0x1005 tval 0x40007000
+page table in unmapped memory: 0x1005 tval 0x100000000
+-- MPRV: M-mode data accesses with another privilege
+MPP=0 SUM=0 MXR=0: PP .. PP
+MPP=0 SUM=0 MXR=1: PP .. PP
+MPP=0 SUM=1 MXR=0: PP .. PP
+MPP=0 SUM=1 MXR=1: PP .. PP
+MPP=1 SUM=0 MXR=0: .P .. PP
+MPP=1 SUM=0 MXR=1: .P .. PP
+MPP=1 SUM=1 MXR=0: .P .. PP
+MPP=1 SUM=1 MXR=1: .P .. PP
+M-mode load with satp set: 0xabcdabcdabcdabcd
+S-mode switches paging on and off: 0xbcd

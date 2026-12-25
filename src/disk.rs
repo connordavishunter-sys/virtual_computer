@@ -5,7 +5,7 @@
 //! its length rounded down to a whole number of sectors. [`FileDisk`] is the one `vcomp` uses
 //! for `--disk`; tests and embedders can supply their own.
 
-use crate::isa::DISK_SECTOR_SIZE;
+use crate::platform::DISK_SECTOR_SIZE;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
