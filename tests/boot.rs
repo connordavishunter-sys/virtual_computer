@@ -220,6 +220,70 @@ fn the_uart_registers_survive_a_snapshot() {
     assert!(b.load_state(&old).is_err());
 }
 
+#[test]
+fn setting_a_bit_in_mip_does_not_latch_the_external_interrupt_line() {
+    // mip.SEIP reads as software bit OR interrupt line, but `csrs mip` must only modify the software
+    // bit. (OpenSBI does `csrs mip, STIP` to give a kernel its timer; a line that happened to be
+    // high at that moment used to stay set in mip for good, and Linux then took endless interrupts.)
+    let mut c = Vec::new();
+    c.extend(li(T0, PLIC_BASE + 4 * IRQ_UART as u64));
+    c.push(addi(T1, ZERO, 1));
+    c.push(sw(T0, T1, 0)); // priority 1
+    c.extend(li(T0, PLIC_BASE + 0x2080));
+    c.extend(li(T1, 1 << IRQ_UART));
+    c.push(sw(T0, T1, 0)); // enable for context 1 (S mode)
+    c.extend(li(T2, UART_BASE));
+    c.push(addi(T1, ZERO, 2));
+    c.push(sb(T2, T1, 1)); // IER: transmitter empty, so the line goes high
+    c.extend(vec![addi(ZERO, ZERO, 0); 1100]); // let the machine look at its lines
+    c.push(csrrs(A3, 0x344, ZERO)); // mip with the line high
+    c.extend(li(T0, 1 << 5));
+    c.push(csrrs(ZERO, 0x344, T0)); // csrs mip, STIP
+    c.push(sb(T2, ZERO, 1)); // IER off: the line drops
+    c.extend(vec![addi(ZERO, ZERO, 0); 1100]);
+    c.push(csrrs(A0, 0x344, ZERO));
+    c.extend(li(T0, 1 << 9));
+    c.push(csrrs(ZERO, 0x344, T0)); // csrs mip, SEIP: this one is meant to stay
+    c.push(csrrs(A1, 0x344, ZERO));
+    c.push(csrrc(ZERO, 0x344, T0)); // and csrc clears it
+    c.push(csrrs(A2, 0x344, ZERO));
+    let r = run(&finish(c), 100_000);
+    assert_eq!(r.result, Ok(0));
+    let reg = |i: u32| r.cpu.regs[i as usize];
+    assert_ne!(reg(A3) & (1 << 9), 0, "the line shows in mip while it is high");
+    assert_eq!(reg(A0) & (1 << 9), 0, "but did not get copied into the software bit");
+    assert_ne!(reg(A0) & (1 << 5), 0, "STIP was set");
+    assert_ne!(reg(A1) & (1 << 9), 0, "a software SEIP stays");
+    assert_eq!(reg(A2) & (1 << 9), 0, "and csrc clears it");
+}
+
+#[test]
+fn wfi_with_a_step_clock_still_reaches_the_timer_when_the_uart_wants_input() {
+    // Linux idles in wfi with the UART's receive interrupt on and a timer armed; with the
+    // instruction-counting clock the timer has to be reached by jumping the clock, not by waiting
+    let mut c = vec![0];
+    let handler = c.len();
+    c.extend(finish(vec![]));
+    let main = c.len();
+    c[0] = jal(ZERO, (main * 4) as i32);
+    c.extend(li(T0, RAM_BASE + (handler as u64) * 4));
+    c.push(csrrw(ZERO, 0x305, T0));
+    c.extend(li(T0, CLINT_BASE + 0x4000));
+    c.extend(li(T1, 1000));
+    c.push(sd(T0, T1, 0)); // mtimecmp
+    c.extend(li(T0, 1 << 7));
+    c.push(csrrs(ZERO, 0x304, T0)); // mie.MTIE
+    c.push(csrrsi(ZERO, 0x300, 8)); // mstatus.MIE
+    c.extend(li(T2, UART_BASE));
+    c.push(addi(T1, ZERO, 1));
+    c.push(sb(T2, T1, 1)); // IER: data available
+    c.push(WFI);
+    c.push(jal(ZERO, 0));
+    let (mut cpu, _) = machine(1 << 20, b"", &bytes(&c));
+    cpu.set_timebase(pebble::bus::Timebase::Steps(1));
+    assert_eq!(cpu.run(1_000_000), Ok(0));
+}
+
 // ---------------------------------------------------------------- the power-off device
 
 fn poweroff(value: u32, width_reg: fn(u32, u32, i32) -> u32) -> Run {
@@ -556,4 +620,70 @@ fn boot_says_so_when_it_has_no_firmware_or_no_kernel() {
         .unwrap();
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("/nonexistent"), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+// ---------------------------------------------------------------- Linux
+
+/// Feeds `text` to the keyboard after a delay (a console typed into after the system is up).
+struct Typed {
+    text: Vec<u8>,
+    at: usize,
+    after: Duration,
+    waited: bool,
+}
+
+impl std::io::Read for Typed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.waited {
+            std::thread::sleep(self.after);
+            self.waited = true;
+        }
+        let n = buf.len().min(self.text.len() - self.at).min(1);
+        buf[..n].copy_from_slice(&self.text[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn linux_boots_under_opensbi_runs_init_and_powers_off() {
+    // needs a kernel and an initramfs, which are not in the repository: build them with
+    // linux/build.sh and point PEBBLE_LINUX at its output directory
+    let Some(dir) = std::env::var_os("PEBBLE_LINUX") else {
+        eprintln!("PEBBLE_LINUX is not set: skipping the Linux boot");
+        return;
+    };
+    let Some(firmware) = firmware() else { return };
+    let dir = Path::new(&dir);
+    let (image, initrd) = (std::fs::read(dir.join("Image")).unwrap(), std::fs::read(dir.join("initramfs.cpio")).unwrap());
+    let out = Buf::default();
+    let keys = Typed { text: b"ping\nexit\n".to_vec(), at: 0, after: Duration::from_secs(3), waited: false };
+    let mut cpu = Cpu::new(128 << 20, Box::new(keys), Box::new(out.clone()));
+    boot::load(&mut cpu, &BootImage { firmware: &firmware, kernel: &image, initrd: Some(&initrd), bootargs: "console=ttyS0 earlycon" }).unwrap();
+    let r = cpu.run(4_000_000_000);
+    cpu.flush();
+    let text = out.text();
+    assert_eq!(r, Ok(0), "{text}");
+    for want in [
+        "OpenSBI v",
+        "Linux version 7.3.5",
+        "riscv-plic: plic@c000000",
+        "10000000.serial: ttyS0 MMIO:0x0000000010000000 (irq = 1, base_baud = 230400) is a 16550A",
+        "Run /init as init process",
+        "init: hello from user space",
+        "init: kernel Linux 7.3.5 on riscv64",
+        "isa\t\t: rv64imac",
+        "mmu\t\t: sv39",
+        "MemTotal:",
+        "SiFive PLIC   10 Edge      ttyS0",
+        "RISC-V INTC    5 Edge      riscv-timer",
+        "you said: ping",
+        "init: powering off",
+        "reboot: Power down",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // the 20 ms sleep took 20 to a few hundred ms (the host clock drives the timer)
+    let slept: u64 = text.split("init: slept ").nth(1).and_then(|s| s.split(' ').next()).and_then(|n| n.parse().ok()).expect("no sleep line");
+    assert!((20..500).contains(&slept), "slept {slept} ms");
 }

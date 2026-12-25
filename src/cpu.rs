@@ -887,8 +887,11 @@ impl Cpu {
             if !timer_src && !dev_src {
                 return Err(Fault::WfiDeadlock);
             }
-            if timer_src && !dev_src && matches!(self.bus.timebase, Timebase::Steps(_)) {
-                // nothing else can happen: let the clock jump to the deadline
+            // (the PIT runs on the host clock, so a running PIT still needs real time to pass)
+            if timer_src && self.bus.pit_next.is_none() && matches!(self.bus.timebase, Timebase::Steps(_)) {
+                // with an instruction-counted clock the only thing that can happen while the hart
+                // sleeps is the timer (or a key, which the next pass of the loop notices): let the
+                // clock jump to the deadline
                 let target = self.bus.mtimecmp;
                 self.bus.set_mtime(target);
                 continue;
@@ -1290,6 +1293,11 @@ impl Cpu {
         let _ = rs2;
         let old = if f3 & 3 == 1 && rd == 0 { 0 } else { self.csr_read(addr).ok_or_else(|| illegal(inst))? };
         if write {
+            // mip.SEIP reads as the OR of the software bit and the interrupt controller's line, but
+            // only the software bit takes part in a set or clear: otherwise `csrs mip, STIP` (what
+            // firmware does to hand a timer interrupt to a kernel) would copy a passing external
+            // interrupt into the software bit, and it would never go away
+            let old = if addr == 0x344 && f3 & 3 != 1 { (old & !MIP_SEIP) | (self.mip_sw & MIP_SEIP) } else { old };
             let new = match f3 & 3 {
                 1 => src,
                 2 => old | src,

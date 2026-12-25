@@ -571,7 +571,7 @@ impl Bus {
                     0 => self.plic.threshold[ctx],
                     4 => {
                         self.poll_pit();
-                        if self.kbd_ctrl & KBD_IRQ_EN != 0 {
+                        if self.kbd_ctrl & KBD_IRQ_EN != 0 || self.uart.wants_input() {
                             self.kbd.poll();
                         }
                         let lines = self.irq_lines();

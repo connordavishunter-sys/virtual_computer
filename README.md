@@ -229,6 +229,24 @@ pebble boot KERNEL [--initrd FILE] [--append "args"] [--firmware FILE] [--ram SI
   the command line and initrd under `/chosen`. Pebble's own devices (disk, display, sound) are not in it: no kernel
   has a driver for them yet.
 
+### Linux
+
+Linux 7.3 boots to a user-space program on Pebble: OpenSBI starts the kernel, which finds the CPU, timer, PLIC and
+UART in the device tree, mounts its initramfs, runs `/init`, takes console input through the UART's interrupt, and
+powers the machine off through the SBI. The kernel and root file system are not in this repository. [linux/](linux/)
+builds them with LLVM (clang, ld.lld, nothing else), from a Linux source tree you have:
+
+```
+linux/build.sh /path/to/linux-7.3.5 /tmp/pebble-linux      # about a minute: Image (2.5 MB) and initramfs.cpio
+pebble boot /tmp/pebble-linux/Image --initrd /tmp/pebble-linux/initramfs.cpio
+```
+
+`linux/config.fragment` is what is added to `make tinyconfig` (64-bit RISC-V, no FPU or SMP, the 16550 console,
+an initramfs, the syscon power-off), and `linux/init.c` is the `/init`: it uses system calls only, no C library. It
+prints what the kernel reports (`/proc/cpuinfo`, `/proc/meminfo`, `/proc/interrupts`), times a 20 ms sleep, echoes
+lines typed on the console until you type `exit`, and powers off. It boots in under a second. There is no shell or
+busybox yet: that needs a RISC-V C library to build against.
+
 `tests/sbi/payload.c` is a small supervisor-mode program that shows what a kernel gets: it calls the SBI (version,
 extension probing, the debug console, a timer interrupt, shutdown), turns Sv39 paging on and takes page faults.
 Pebble and QEMU print the same thing for it. Build it with `tests/sbi/build.sh` and run
@@ -298,8 +316,10 @@ at ten terminal sizes, random keys and clicks, and (where util-linux's `script` 
 pseudo-terminal, checking that it takes the screen and the mouse and gives them back.
 
 `tests/boot.rs` covers the UART (every register, both interrupts through the PLIC, snapshots), the power-off device,
-the device tree (decompiled with `dtc` when it is installed), the boot loader, and a real boot: OpenSBI starting
-`tests/sbi/bin/payload.elf` and the program's transcript (skipped when no OpenSBI firmware is installed).
+the device tree (decompiled with `dtc` when it is installed), the boot loader, and real boots: OpenSBI starting
+`tests/sbi/bin/payload.elf` and its transcript (skipped when no OpenSBI firmware is installed), and Linux, when
+`PEBBLE_LINUX` names a directory holding `Image` and `initramfs.cpio` (from `linux/build.sh`): the test checks the
+kernel's messages, a line typed on the console and the power-off.
 
 The rest: `tests/rv_basic.rs` (instruction edge cases, the disassembler, the CLI), `tests/devices.rs`
 (UART output, keyboard, disk, sound, timer, PIT/PLIC interrupts, snapshots, ELF loading), `tests/audio.rs`
@@ -313,9 +333,9 @@ debugger and TUI (the new terminal interface above replaces its debugger), a mon
 assembly, are kept in [legacy/](legacy/) (with their old README and tests) and are **not built**. The
 devices kept their registers so that these can be ported. Next steps, roughly in order:
 
-1. **Booting Linux.** The firmware, device tree and UART are in place; what is left is trying a kernel and fixing what
-   it finds (no kernel image is bundled).
-2. Describing the disk, display and sound in the device tree, with drivers for them (a virtio-style disk would let
+1. A **root file system and a shell** for Linux (busybox or similar; it needs a RISC-V C library, or a prebuilt static
+   binary), and a disk the kernel can use.
+2. Describing the disk, display and sound in the device tree, with drivers for them (a virtio-mmio disk would let
    Linux use `--disk` without a custom driver).
 3. A RISC-V assembler and the monitor and Forth ported to it; the guest file-system library.
 4. Boot mode in the terminal interface (today it is `pebble boot` on the command line).
