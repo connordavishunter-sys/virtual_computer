@@ -46,6 +46,7 @@ pub enum Lower {
 pub enum Action {
     OpenProgram,
     ReloadProgram,
+    BootKernel,
     AttachDisk,
     DetachDisk,
     SaveSnapshot,
@@ -103,6 +104,7 @@ pub const MENUS: [MenuDef; 5] = [
         items: &[
             item("Open program...", "F3", Action::OpenProgram),
             item("Reload program file", "", Action::ReloadProgram),
+            item("Boot kernel (OpenSBI)", "", Action::BootKernel),
             SEP,
             item("Attach disk...", "F4", Action::AttachDisk),
             item("Detach disk", "", Action::DetachDisk),
@@ -252,6 +254,8 @@ pub struct App {
     pub active: Settings,
     pub program: Option<Program>,
     pub program_path: Option<PathBuf>,
+    /// The machine boots the kernel in the settings under OpenSBI (rather than running `program`).
+    pub booted: bool,
     pub backend: Option<Backend>,
     pub symbols: Arc<Symbols>,
     pub snap: Option<Snapshot>,
@@ -355,6 +359,7 @@ impl App {
             settings: launch.settings,
             program: None,
             program_path: None,
+            booted: false,
             backend: None,
             symbols: Arc::new(Symbols::default()),
             snap: None,
@@ -393,6 +398,11 @@ impl App {
                 None => None,
             };
             app.load_program(Path::new(path), restore)?;
+        } else if app.settings.boots() {
+            // OpenSBI boot is on and a kernel is named: start it, as an open program would be
+            if let Err(e) = app.boot_kernel() {
+                app.msg = e;
+            }
         }
         Ok(app)
     }
@@ -400,8 +410,13 @@ impl App {
     // ---- the machine
 
     fn config(&self, restore: Option<Vec<u8>>) -> Result<MachineConfig, String> {
-        let program = self.program.clone().ok_or("no program is loaded")?;
-        let mut cfg = self.active.machine(program, restore)?;
+        let boot = self.booted && self.active.boots();
+        let program = match (&self.program, boot) {
+            (Some(p), false) => p.clone(),
+            (_, true) => Program { name: self.active.kernel.clone(), bytes: Vec::new() },
+            (None, false) => return Err("no program is loaded".into()),
+        };
+        let mut cfg = self.active.machine(program, boot, restore)?;
         cfg.audio.volume = self.volume.clone(); // the one the menu and the dialog change
         Ok(cfg)
     }
@@ -432,7 +447,13 @@ impl App {
     pub fn restart(&mut self, restore: Option<Vec<u8>>) -> Result<(), String> {
         let cfg = self.config(restore)?;
         // find out that it cannot work before the machine that does is taken apart
-        check_fits(&cfg.program, cfg.ram)?;
+        match &cfg.boot {
+            Some(b) => {
+                let mut trial = crate::cpu::Cpu::new(cfg.ram, Box::new(std::io::empty()), Box::new(std::io::sink()));
+                b.load(&mut trial)?;
+            }
+            None => check_fits(&cfg.program, cfg.ram)?,
+        }
         // the old machine goes first: it may hold the disk image and the sound file
         self.backend = None;
         let b = Backend::spawn(cfg)?;
@@ -451,16 +472,39 @@ impl App {
         Ok(())
     }
 
+    /// Boot the kernel the settings name, under OpenSBI.
+    pub fn boot_kernel(&mut self) -> Result<(), String> {
+        if !self.settings.boots() {
+            return Err("turn on Boot with OpenSBI and choose a kernel in File > Settings".into());
+        }
+        let before = (self.active.clone(), self.booted);
+        // the machine is built from the settings in force: take the boot ones from the dialog's
+        self.active.opensbi = self.settings.opensbi;
+        self.active.kernel = self.settings.kernel.clone();
+        self.active.initrd = self.settings.initrd.clone();
+        self.active.boot_args = self.settings.boot_args.clone();
+        self.active.firmware = self.settings.firmware.clone();
+        self.booted = true;
+        if let Err(e) = self.restart(None) {
+            (self.active, self.booted) = before;
+            return Err(e);
+        }
+        self.focus = Focus::Console;
+        self.msg = format!("booting {}", self.active.kernel);
+        Ok(())
+    }
+
     /// Read a program file and start it.
     pub fn load_program(&mut self, path: &Path, restore: Option<Vec<u8>>) -> Result<(), String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        let previous = (self.program.take(), self.program_path.take());
+        let previous = (self.program.take(), self.program_path.take(), self.booted);
         self.program = Some(Program { name: name.clone(), bytes });
         self.program_path = Some(path.to_path_buf());
+        self.booted = false;
         if let Err(e) = self.restart(restore) {
             // keep what was running
-            (self.program, self.program_path) = previous;
+            (self.program, self.program_path, self.booted) = previous;
             return Err(e);
         }
         self.focus = Focus::Console;
@@ -552,6 +596,7 @@ impl App {
             Action::LayoutDebugger | Action::LayoutConsole | Action::LayoutScreen => true,
             Action::LowerMemory | Action::LowerScreen | Action::LowerCsrs => true,
             Action::ReloadProgram => self.program_path.is_some(),
+            Action::BootKernel => self.settings.boots(),
             Action::DetachDisk => !self.active.disk.trim().is_empty(),
             Action::SaveSnapshot | Action::LoadSnapshot | Action::GotoAddress | Action::AddBreakpoint | Action::FollowPc => has,
             Action::ToggleBreakpoint | Action::ClearBreakpoints => has,
@@ -614,6 +659,12 @@ impl App {
                         Err(e) => e,
                     };
                 }
+            }
+            Action::BootKernel => {
+                self.msg = match self.boot_kernel() {
+                    Ok(()) => self.msg.clone(),
+                    Err(e) => e,
+                };
             }
             Action::AttachDisk => {
                 let cur = self.settings.disk.clone();
@@ -787,6 +838,9 @@ impl App {
             match purpose {
                 Purpose::SettingsDisk => dlg.s.disk = text,
                 Purpose::SettingsWav => dlg.s.wav = text,
+                Purpose::SettingsKernel => dlg.s.kernel = text,
+                Purpose::SettingsInitrd => dlg.s.initrd = text,
+                Purpose::SettingsFirmware => dlg.s.firmware = text,
                 _ => dlg.s.snapshot = text,
             }
             self.modal = Modal::Settings(*dlg);
@@ -822,7 +876,7 @@ impl App {
                 self.settings.snapshot = text.clone();
                 self.send(Cmd::Load(text));
             }
-            Purpose::SettingsWav | Purpose::SettingsSnapshot => {}
+            Purpose::SettingsWav | Purpose::SettingsSnapshot | Purpose::SettingsKernel | Purpose::SettingsInitrd | Purpose::SettingsFirmware => {}
         }
     }
 
@@ -838,10 +892,28 @@ impl App {
         }
         let restart = new.needs_restart(&self.active);
         let disk_changed = new.disk != self.active.disk;
+        let boot_changed = new.boot_changed(&self.active);
         self.settings = new.clone();
         let saved = self.save_settings();
         self.modal = Modal::None;
-        if self.backend.is_none() {
+        if boot_changed && new.boots() {
+            // OpenSBI boot was turned on or its kernel changed: start the kernel
+            let previous = std::mem::replace(&mut self.active, new);
+            self.msg = match self.boot_kernel() {
+                Ok(()) => "settings applied; booting the kernel".into(),
+                Err(e) => {
+                    self.active = previous; // what is still running keeps its settings
+                    e
+                }
+            };
+        } else if boot_changed && self.booted {
+            // OpenSBI boot was turned off (or its kernel cleared) while the kernel runs: stop it
+            self.active = new;
+            self.backend = None;
+            self.booted = false;
+            self.snap = None;
+            self.msg = "OpenSBI boot is off: open a program to run".into();
+        } else if self.backend.is_none() {
             self.active = new;
             self.msg = "settings saved".into();
         } else if restart {
@@ -1136,6 +1208,9 @@ impl App {
             Field::Disk => ("Disk image (a new name makes one)", Purpose::SettingsDisk, d.s.disk.clone()),
             Field::Wav => ("WAV file for the sound", Purpose::SettingsWav, d.s.wav.clone()),
             Field::Snapshot => ("Snapshot file", Purpose::SettingsSnapshot, d.s.snapshot.clone()),
+            Field::Kernel => ("Kernel (a Linux Image, ELF or flat binary)", Purpose::SettingsKernel, d.s.kernel.clone()),
+            Field::Initrd => ("Initramfs (a cpio archive)", Purpose::SettingsInitrd, d.s.initrd.clone()),
+            Field::Firmware => ("OpenSBI firmware (fw_dynamic.bin)", Purpose::SettingsFirmware, d.s.firmware.clone()),
             _ => {
                 self.modal = Modal::Settings(d);
                 return;
@@ -1316,6 +1391,7 @@ pub fn help_message() -> Message {
             l("  Up/Down/Left/Right move, Enter picks, Esc closes; the mouse works"),
             l("  File picker: type a name, Tab completes, Alt-Up parent, Alt-H hidden"),
             l("  Settings: Tab/Up/Down fields, Space toggles, F4 browse, Enter OK"),
+            l("  Settings > Boot with OpenSBI: pick a kernel and initramfs to boot Linux"),
         ],
     }
 }

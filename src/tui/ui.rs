@@ -547,11 +547,11 @@ fn draw_settings(f: &mut Frame, area: Rect, d: &SettingsDlg, hits: &mut Hits) {
     let inner = begin_dialog(f, area, hits, r, "Settings");
     let iw = inner.width as usize;
     let label_w = 24usize;
-    for (i, fld) in FIELDS.iter().enumerate() {
-        if i as u16 >= inner.height.saturating_sub(5) {
-            break;
-        }
-        let y = inner.y + i as u16;
+    // more fields than rows: scroll so that the selected one is always shown
+    let visible = inner.height.saturating_sub(5) as usize;
+    let first = (d.sel + 1).saturating_sub(visible.max(1));
+    for (i, fld) in FIELDS.iter().enumerate().skip(first).take(visible) {
+        let y = inner.y + (i - first) as u16;
         let row = Rect::new(inner.x, y, inner.width, 1);
         let on = fld.enabled(&d.s);
         let sel = d.sel == i;

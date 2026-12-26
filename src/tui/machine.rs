@@ -30,6 +30,26 @@ pub struct Program {
     pub bytes: Vec<u8>,
 }
 
+/// A kernel to boot under OpenSBI instead of running a program directly (see [`crate::boot`]).
+#[derive(Clone)]
+pub struct BootSpec {
+    /// The kernel's file name, for messages.
+    pub name: String,
+    pub firmware: Vec<u8>,
+    pub kernel: Vec<u8>,
+    pub initrd: Option<Vec<u8>>,
+    /// The kernel command line.
+    pub args: String,
+}
+
+impl BootSpec {
+    /// Put the pieces in `cpu`'s RAM and set the registers (what `pebble boot` does).
+    pub fn load(&self, cpu: &mut Cpu) -> Result<(), String> {
+        let img = crate::boot::BootImage { firmware: &self.firmware, kernel: &self.kernel, initrd: self.initrd.as_deref(), bootargs: &self.args };
+        crate::boot::load(cpu, &img).map(|_| ()).map_err(|e| format!("{}: {e}", self.name))
+    }
+}
+
 /// A disk image to attach; `create` is the size to make it if the file does not exist.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiskSpec {
@@ -41,6 +61,8 @@ pub struct DiskSpec {
 #[derive(Clone)]
 pub struct MachineConfig {
     pub program: Program,
+    /// With this set, OpenSBI and a kernel are loaded instead of `program`.
+    pub boot: Option<BootSpec>,
     pub ram: usize,
     /// `Some(n)`: the timer ticks once per `n` instructions instead of by the host clock.
     pub steps_timer: Option<u64>,
@@ -324,7 +346,10 @@ impl Machine {
         let mut cpu = Cpu::new(cfg.ram, Box::new(ChannelKeyboard(kbd)), Box::new(SharedOut(out)));
         cpu.set_wake_handle(wake.clone());
         let name = &cfg.program.name;
-        let symbols = if crate::elf::is_elf(&cfg.program.bytes) {
+        let symbols = if let Some(boot) = &cfg.boot {
+            boot.load(&mut cpu)?;
+            Vec::new()
+        } else if crate::elf::is_elf(&cfg.program.bytes) {
             cpu.load_elf(&cfg.program.bytes).map_err(|e| format!("{name}: {e}"))?
         } else {
             cpu.load_image(&cfg.program.bytes).map_err(|e| format!("{name}: {e}"))?;

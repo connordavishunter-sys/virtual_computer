@@ -151,6 +151,13 @@ or the keyboard.
 - **File picker** (for programs, disks and snapshots): folders first, click or type to select, double-click or
   Enter to open, Tab completes a name, Backspace on an empty name goes up, a new name makes a new file where that
   is allowed (a disk image is created at the size in the settings).
+- **Booting a kernel** (File > Settings, at the top): tick *Boot with OpenSBI*, then choose a **Kernel** (a Linux `Image`,
+  an ELF file or a flat binary) and optionally an **Initramfs** (both have Browse buttons), the kernel's command line and
+  an OpenSBI firmware file (empty finds it, see "Booting a kernel" below). OK starts it at once: OpenSBI's banner and the
+  kernel's messages appear in the console pane and the keyboard goes to the kernel's console. A small RAM size is raised to
+  128M when the box is ticked. Starting the interface with OpenSBI on and a kernel chosen boots it straight away; File >
+  Open program runs a single program instead, File > Boot kernel returns to the kernel, and Machine > Reset starts the
+  current one again. It runs paused unless *Run at once* is on (F5 runs).
 - **Settings** (File > Settings): RAM size, whether the timer follows the host clock or counts instructions, the
   disk image (with a Browse button), the size of a new disk, sound (play through the host, its volume, and/or write
   a WAV file), whether a program starts running when loaded, and the snapshot file. They are checked before they are kept and are

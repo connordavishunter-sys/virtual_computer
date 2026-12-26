@@ -482,7 +482,12 @@ fn the_settings_dialog_checks_values_applies_them_and_remembers_them() {
     for label in ["RAM size", "Timer runs on", "Disk image", "Play sound", "Snapshot file", "[Browse]"] {
         assert!(has(&s, label), "{label}: {s}");
     }
-    // a bad value is reported and the dialog stays open
+    // a bad value is reported and the dialog stays open (the dialog opens on its first field, which
+    // is the OpenSBI switch: move down to the RAM size)
+    let ram = pebble::tui::settings::FIELDS.iter().position(|f| *f == pebble::tui::settings::Field::Ram).unwrap();
+    for _ in 0..ram {
+        press(&mut app, KeyCode::Tab);
+    }
     for _ in 0..3 {
         press(&mut app, KeyCode::Backspace);
     }
@@ -650,7 +655,7 @@ fn the_console_wraps_scrolls_and_handles_carriage_control() {
 
 #[test]
 fn settings_round_trip_through_their_file_and_say_what_needs_a_restart() {
-    let s = Settings { ram: "64M".into(), steps_timer: true, steps_per_tick: "10".into(), disk: "/x/d.img".into(), audio_play: true, volume: "35".into(), wav: "/x/o.wav".into(), autorun: true, snapshot: "s.snap".into(), last_dir: "/x".into(), disk_size: "2M".into() };
+    let s = Settings { ram: "64M".into(), steps_timer: true, steps_per_tick: "10".into(), disk: "/x/d.img".into(), audio_play: true, volume: "35".into(), wav: "/x/o.wav".into(), autorun: true, snapshot: "s.snap".into(), last_dir: "/x".into(), disk_size: "2M".into(), opensbi: true, kernel: "/k/Image".into(), initrd: "/k/rootfs.cpio".into(), boot_args: "console=ttyS0 quiet".into(), firmware: "/k/fw.bin".into() };
     assert_eq!(Settings::parse(&s.to_text()), s);
     assert_eq!(Settings::parse("garbage\nram = 8M\nunknown=1"), Settings { ram: "8M".into(), ..Settings::default() });
     let base = Settings::default();
@@ -1070,4 +1075,226 @@ fn a_restarted_machine_keeps_the_volume() {
     wait(&mut app, "the new machine", |a| a.snap.as_ref().is_some_and(|s| !s.sound.is_empty()));
     assert_eq!(app.volume_now(), 80);
     assert!(has(&screen(&mut app), "♪ WAV file 80%"));
+}
+
+// ------------------------------------------------------------------ booting a kernel under OpenSBI
+
+fn payload_path() -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sbi/bin/payload.elf").to_string_lossy().into_owned()
+}
+
+/// Select the settings field `f` in the open dialog (from wherever the selection is).
+fn goto_field(app: &mut App, f: pebble::tui::settings::Field) {
+    let want = pebble::tui::settings::FIELDS.iter().position(|x| *x == f).unwrap();
+    for _ in 0..pebble::tui::settings::FIELDS.len() {
+        match &app.modal {
+            Modal::Settings(d) if d.sel == want => return,
+            Modal::Settings(_) => press(app, KeyCode::Tab),
+            _ => panic!("the settings dialog is not open"),
+        }
+    }
+    panic!("never reached {f:?}");
+}
+
+#[test]
+fn the_settings_dialog_has_an_opensbi_switch_that_unlocks_the_kernel_and_initramfs() {
+    use pebble::tui::settings::Field;
+    let dir = tmp("sbi-dialog");
+    let mut app = empty_app(&dir);
+    app.do_action(Action::Settings);
+    let s = screen(&mut app);
+    for label in ["Boot with OpenSBI", "Kernel", "Initramfs", "Kernel arguments", "OpenSBI firmware"] {
+        assert!(has(&s, label), "{label}: {s}");
+    }
+    // it opens on the switch, which is off; the kernel fields are not in use until it is on
+    let Modal::Settings(d) = &app.modal else { panic!() };
+    assert_eq!(d.field(), Field::OpenSbi);
+    assert!(!d.s.opensbi && !Field::Kernel.enabled(&d.s) && !Field::Initrd.enabled(&d.s));
+    // Space turns it on; the default 16M is too small for a kernel, so the RAM goes up where it can be seen
+    press(&mut app, KeyCode::Char(' '));
+    let Modal::Settings(d) = &app.modal else { panic!() };
+    assert!(d.s.opensbi && Field::Kernel.enabled(&d.s) && Field::Initrd.enabled(&d.s));
+    assert_eq!(d.s.ram, "128M");
+    assert!(has(&screen(&mut app), "128M"));
+    // a click on the field toggles it too
+    let i = pebble::tui::settings::FIELDS.iter().position(|f| *f == Field::OpenSbi).unwrap();
+    click_hit(&mut app, Hit::SetField(i));
+    let Modal::Settings(d) = &app.modal else { panic!() };
+    assert!(!d.s.opensbi);
+    click_hit(&mut app, Hit::SetField(i));
+    // Browse finds the kernel and the initramfs, and comes back to the dialog with the names filled in
+    std::fs::write(dir.join("Image"), b"not a real kernel").unwrap();
+    std::fs::write(dir.join("rootfs.cpio"), b"not a real archive").unwrap();
+    goto_field(&mut app, Field::Kernel);
+    press(&mut app, KeyCode::F(4));
+    assert!(matches!(&app.modal, Modal::Picker(p, Some(_)) if p.purpose == Purpose::SettingsKernel));
+    typed(&mut app, "Image");
+    press(&mut app, KeyCode::Enter);
+    goto_field(&mut app, Field::Initrd);
+    press(&mut app, KeyCode::F(4));
+    assert!(matches!(&app.modal, Modal::Picker(p, Some(_)) if p.purpose == Purpose::SettingsInitrd));
+    typed(&mut app, "rootfs.cpio");
+    press(&mut app, KeyCode::Enter);
+    let Modal::Settings(d) = &app.modal else { panic!("back in the dialog") };
+    assert!(d.s.kernel.ends_with("Image") && d.s.initrd.ends_with("rootfs.cpio"), "{:?} {:?}", d.s.kernel, d.s.initrd);
+    // the picker only takes files that exist for these
+    goto_field(&mut app, Field::Kernel);
+    press(&mut app, KeyCode::F(4));
+    typed(&mut app, "missing");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(&app.modal, Modal::Picker(..)), "a file that does not exist is refused");
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(&app.modal, Modal::Settings(_)));
+}
+
+#[test]
+fn opensbi_settings_are_kept_validated_and_say_what_needs_a_boot() {
+    let base = Settings::default();
+    assert!(!base.boots() && !base.opensbi);
+    assert_eq!(base.boot_args, "console=ttyS0 earlycon");
+    let on = Settings { opensbi: true, kernel: "k".into(), ..base.clone() };
+    assert!(on.boots());
+    assert!(!Settings { opensbi: true, ..base.clone() }.boots(), "no kernel named");
+    assert!(!Settings { kernel: "k".into(), ..base.clone() }.boots(), "switched off");
+    assert!(on.boot_changed(&base));
+    assert!(Settings { kernel: "other".into(), ..on.clone() }.boot_changed(&on));
+    assert!(Settings { initrd: "i".into(), ..on.clone() }.boot_changed(&on));
+    assert!(Settings { boot_args: "quiet".into(), ..on.clone() }.boot_changed(&on));
+    assert!(!Settings { ram: "64M".into(), ..on.clone() }.boot_changed(&on), "the RAM size restarts, it does not choose a boot");
+    assert!(!Settings { kernel: "other".into(), ..base.clone() }.boot_changed(&base), "the kernel is ignored while it is off");
+    // a kernel that is not there is reported by name, before anything is started
+    let missing = Settings { opensbi: true, kernel: "/nonexistent/Image".into(), ..base.clone() };
+    let e = missing.validate().unwrap_err();
+    assert!(e.contains("Kernel") && e.contains("/nonexistent/Image"), "{e}");
+}
+
+#[test]
+fn a_kernel_chosen_in_the_settings_boots_under_opensbi_and_a_reset_boots_it_again() {
+    let Some(_) = pebble::boot::find_firmware() else {
+        eprintln!("OpenSBI is not installed: skipping");
+        return;
+    };
+    use pebble::tui::settings::Field;
+    let dir = tmp("sbi-boot");
+    let mut app = App::new(Launch { settings: Settings { autorun: true, last_dir: dir.to_string_lossy().into_owned(), ..Settings::default() }, config: Some(dir.join("config")), ..Launch::default() }).unwrap();
+    assert!(app.backend.is_none(), "nothing is running yet");
+    app.do_action(Action::Settings);
+    press(&mut app, KeyCode::Char(' ')); // Boot with OpenSBI
+    goto_field(&mut app, Field::Kernel);
+    typed(&mut app, &payload_path());
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::None), "{}", app.msg);
+    assert!(app.booted && app.backend.is_some(), "{}", app.msg);
+    let saved = std::fs::read_to_string(dir.join("config")).unwrap();
+    assert!(saved.contains("opensbi=true") && saved.contains("payload.elf"), "{saved}");
+    wait(&mut app, "the payload to finish", |a| a.console.text().contains("payload: shutting down"));
+    let text = app.console.text();
+    for want in ["OpenSBI v", "Platform Console Device     : uart8250", "payload: hello from supervisor mode", "payload: sbi spec major: 3"] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    wait(&mut app, "the machine to power off", |a| matches!(a.snap.as_ref().map(|s| &s.state), Some(pebble::tui::machine::RunState::Halted(0))));
+    // Machine > Reset starts the boot over: the console is cleared and the banner comes again
+    press(&mut app, KeyCode::F(9));
+    wait(&mut app, "the console to be cleared", |a| !a.console.text().contains("payload: shutting down"));
+    wait(&mut app, "the reset machine", |a| a.snap.as_ref().is_some_and(|s| s.state == pebble::tui::machine::RunState::Paused && s.steps == 0));
+    press(&mut app, KeyCode::F(5)); // like any program, a reset machine waits at its first instruction
+    wait(&mut app, "the second boot", |a| a.console.text().contains("payload: shutting down"));
+    assert_eq!(app.console.text().matches("OpenSBI v").count(), 1, "one banner after the reset");
+}
+
+#[test]
+fn a_kernel_that_cannot_be_booted_is_reported_and_the_running_program_is_kept() {
+    let dir = tmp("sbi-bad");
+    let mut app = app_with(&dir, true);
+    wait(&mut app, "the program", |a| a.snap.as_ref().is_some());
+    // the dialog refuses a kernel file that is not there
+    app.do_action(Action::Settings);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Tab);
+    typed(&mut app, "/nonexistent/Image");
+    press(&mut app, KeyCode::Enter);
+    let Modal::Settings(d) = &app.modal else { panic!("the dialog stays open") };
+    assert!(d.error.contains("Kernel") && d.error.contains("/nonexistent/Image"), "{}", d.error);
+    // a file that is there but is no use as a kernel (too big for the RAM) is reported on boot, and the program is still the machine
+    press(&mut app, KeyCode::Esc);
+    let big = dir.join("big");
+    std::fs::write(&big, vec![1u8; 20 << 20]).unwrap();
+    app.do_action(Action::Settings);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Tab);
+    typed(&mut app, big.to_str().unwrap());
+    if pebble::boot::find_firmware().is_some() {
+        // ... with 128M of RAM it fits, so make it not
+        goto_field_ram(&mut app, "8M");
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.msg.is_empty());
+        assert!(!app.booted, "{}", app.msg);
+        assert!(app.backend.is_some(), "the program was not taken down");
+    }
+}
+
+fn goto_field_ram(app: &mut App, value: &str) {
+    goto_field(app, pebble::tui::settings::Field::Ram);
+    app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    typed(app, value);
+}
+
+#[test]
+fn opening_a_program_leaves_kernel_boot_and_the_menu_boots_the_kernel_again() {
+    let Some(_) = pebble::boot::find_firmware() else {
+        eprintln!("OpenSBI is not installed: skipping");
+        return;
+    };
+    let dir = tmp("sbi-menu");
+    let prog = dir.join("echo.bin");
+    std::fs::write(&prog, echo_program()).unwrap();
+    let s = Settings { opensbi: true, kernel: payload_path(), ram: "64M".into(), autorun: true, last_dir: dir.to_string_lossy().into_owned(), ..Settings::default() };
+    // with OpenSBI on and a kernel named, the interface starts by booting it
+    let mut app = App::new(Launch { settings: s, config: Some(dir.join("config")), ..Launch::default() }).unwrap();
+    assert!(app.booted && app.backend.is_some(), "{}", app.msg);
+    wait(&mut app, "the payload", |a| a.console.text().contains("payload: shutting down"));
+    // Open program runs that program instead
+    app.load_program(&prog, None).unwrap();
+    assert!(!app.booted);
+    wait(&mut app, "the echo program", |a| a.console.text().contains("hi"));
+    assert!(!app.console.text().contains("OpenSBI"));
+    // File > Boot kernel goes back to the kernel
+    assert!(app.enabled(Action::BootKernel));
+    app.do_action(Action::BootKernel);
+    assert!(app.booted, "{}", app.msg);
+    wait(&mut app, "the kernel again", |a| a.console.text().contains("payload: shutting down"));
+}
+
+#[test]
+fn linux_boots_from_the_settings_dialog_and_takes_typing() {
+    // needs the kernel and initramfs that linux/build.sh makes (PEBBLE_LINUX is their folder)
+    let (Some(dir), Some(_)) = (std::env::var_os("PEBBLE_LINUX"), pebble::boot::find_firmware()) else {
+        eprintln!("PEBBLE_LINUX is not set or OpenSBI is not installed: skipping");
+        return;
+    };
+    use pebble::tui::settings::Field;
+    let tmpdir = tmp("sbi-linux");
+    let mut app = App::new(Launch { settings: Settings { autorun: true, last_dir: tmpdir.to_string_lossy().into_owned(), ..Settings::default() }, config: Some(tmpdir.join("config")), ..Launch::default() }).unwrap();
+    app.do_action(Action::Settings);
+    press(&mut app, KeyCode::Char(' '));
+    goto_field(&mut app, Field::Kernel);
+    typed(&mut app, Path::new(&dir).join("Image").to_str().unwrap());
+    goto_field(&mut app, Field::Initrd);
+    typed(&mut app, Path::new(&dir).join("initramfs.cpio").to_str().unwrap());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.booted, "{}", app.msg);
+    wait(&mut app, "the prompt", |a| a.console.text().contains("type something"));
+    for c in "hello linux".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    wait(&mut app, "the echo", |a| a.console.text().contains("you said: hello linux"));
+    let s = screen(&mut app);
+    assert!(has(&s, "you said: hello linux"), "{s}");
+    for c in "exit".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    press(&mut app, KeyCode::Enter);
+    wait(&mut app, "the power-off", |a| matches!(a.snap.as_ref().map(|s| &s.state), Some(pebble::tui::machine::RunState::Halted(0))));
+    assert!(app.console.text().contains("reboot: Power down"));
 }

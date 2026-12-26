@@ -1,6 +1,6 @@
 //! The emulator's configuration, as the settings dialog edits it and as it is kept on disk.
 
-use super::machine::{DiskSpec, MachineConfig, Program};
+use super::machine::{BootSpec, DiskSpec, MachineConfig, Program};
 use crate::audio::AudioOpts;
 use crate::util::{parse_bytes, parse_ram};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,16 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// Boot a kernel under OpenSBI (with `kernel`) instead of running a program directly.
+    pub opensbi: bool,
+    /// The kernel: a Linux `Image`, an ELF file or a flat binary.
+    pub kernel: String,
+    /// The initial RAM disk (empty: none).
+    pub initrd: String,
+    /// The kernel's command line.
+    pub boot_args: String,
+    /// The OpenSBI firmware file (empty: look in the usual places).
+    pub firmware: String,
     /// RAM size as typed (`16M`).
     pub ram: String,
     /// The timer counts instructions instead of following the host clock.
@@ -36,6 +46,11 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            opensbi: false,
+            kernel: String::new(),
+            initrd: String::new(),
+            boot_args: DEFAULT_BOOT_ARGS.into(),
+            firmware: String::new(),
             ram: "16M".into(),
             steps_timer: false,
             steps_per_tick: "1".into(),
@@ -51,6 +66,12 @@ impl Default for Settings {
     }
 }
 
+/// What the kernel is told when nothing else is set.
+pub const DEFAULT_BOOT_ARGS: &str = "console=ttyS0 earlycon";
+
+/// The RAM a kernel is given when OpenSBI boot is switched on and the RAM setting is smaller.
+pub const BOOT_RAM: &str = "128M";
+
 /// `~` and `~/x` mean the home folder.
 pub fn expand_tilde(p: &str) -> PathBuf {
     if p == "~" || p.starts_with("~/") {
@@ -62,8 +83,36 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 }
 
 impl Settings {
-    /// Check the values and build the machine they describe.
-    pub fn machine(&self, program: Program, restore: Option<Vec<u8>>) -> Result<MachineConfig, String> {
+    /// Is there a kernel to boot (OpenSBI is on and a kernel is named)?
+    pub fn boots(&self) -> bool {
+        self.opensbi && !self.kernel.trim().is_empty()
+    }
+
+    /// Read the firmware, kernel and initramfs the settings name. A missing file is an error that
+    /// says which one.
+    pub fn boot_spec(&self) -> Result<BootSpec, String> {
+        let read = |what: &str, path: &Path| std::fs::read(path).map_err(|e| format!("{what}: {}: {e}", path.display()));
+        let kernel_path = expand_tilde(self.kernel.trim());
+        let firmware_path = match self.firmware.trim() {
+            "" => crate::boot::find_firmware().ok_or(crate::boot::NO_FIRMWARE)?,
+            f => expand_tilde(f),
+        };
+        let initrd = match self.initrd.trim() {
+            "" => None,
+            i => Some(read("Initramfs", &expand_tilde(i))?),
+        };
+        Ok(BootSpec {
+            name: kernel_path.file_name().map_or_else(|| self.kernel.clone(), |n| n.to_string_lossy().into_owned()),
+            firmware: read("OpenSBI firmware", &firmware_path)?,
+            kernel: read("Kernel", &kernel_path)?,
+            initrd,
+            args: self.boot_args.clone(),
+        })
+    }
+
+    /// Check the values and build the machine they describe. With `boot` the machine starts the
+    /// kernel under OpenSBI; otherwise it runs `program`.
+    pub fn machine(&self, program: Program, boot: bool, restore: Option<Vec<u8>>) -> Result<MachineConfig, String> {
         let ram = parse_ram(&self.ram).map_err(|e| format!("RAM: {e}"))?;
         let steps_timer = if self.steps_timer {
             match self.steps_per_tick.trim().parse::<u64>() {
@@ -76,6 +125,7 @@ impl Settings {
         let volume = self.volume_percent()?;
         Ok(MachineConfig {
             program,
+            boot: if boot { Some(self.boot_spec()?) } else { None },
             ram,
             steps_timer,
             disk: self.disk_spec()?,
@@ -118,7 +168,14 @@ impl Settings {
 
     /// Check everything the dialog edits (so a bad value is reported before it is kept).
     pub fn validate(&self) -> Result<(), String> {
-        self.machine(Program { name: String::new(), bytes: Vec::new() }, None).map(|_| ())
+        self.machine(Program { name: String::new(), bytes: Vec::new() }, self.boots(), None).map(|_| ())
+    }
+
+    /// Do the two differ in what is booted (so the machine must be started again from it)?
+    pub fn boot_changed(&self, other: &Settings) -> bool {
+        self.opensbi != other.opensbi
+            || (self.opensbi
+                && (self.kernel != other.kernel || self.initrd != other.initrd || self.boot_args != other.boot_args || self.firmware != other.firmware))
     }
 
     /// Do the two differ in anything that needs the machine rebuilt (rather than a disk swap)?
@@ -157,6 +214,11 @@ impl Settings {
             let (k, v) = (k.trim(), v.trim().to_string());
             let b = v == "true";
             match k {
+                "opensbi" => s.opensbi = b,
+                "kernel" => s.kernel = v,
+                "initrd" => s.initrd = v,
+                "boot_args" => s.boot_args = v,
+                "firmware" => s.firmware = v,
                 "ram" => s.ram = v,
                 "steps_timer" => s.steps_timer = b,
                 "steps_per_tick" => s.steps_per_tick = v,
@@ -176,8 +238,8 @@ impl Settings {
 
     pub fn to_text(&self) -> String {
         format!(
-            "# Pebble's settings (written by the terminal interface)\nram={}\nsteps_timer={}\nsteps_per_tick={}\ndisk={}\ndisk_size={}\naudio_play={}\nvolume={}\nwav={}\nautorun={}\nsnapshot={}\nlast_dir={}\n",
-            self.ram, self.steps_timer, self.steps_per_tick, self.disk, self.disk_size, self.audio_play, self.volume, self.wav, self.autorun, self.snapshot, self.last_dir
+            "# Pebble's settings (written by the terminal interface)\nopensbi={}\nkernel={}\ninitrd={}\nboot_args={}\nfirmware={}\nram={}\nsteps_timer={}\nsteps_per_tick={}\ndisk={}\ndisk_size={}\naudio_play={}\nvolume={}\nwav={}\nautorun={}\nsnapshot={}\nlast_dir={}\n",
+            self.opensbi, self.kernel, self.initrd, self.boot_args, self.firmware, self.ram, self.steps_timer, self.steps_per_tick, self.disk, self.disk_size, self.audio_play, self.volume, self.wav, self.autorun, self.snapshot, self.last_dir
         )
     }
 
@@ -200,6 +262,11 @@ impl Settings {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
+    OpenSbi,
+    Kernel,
+    Initrd,
+    BootArgs,
+    Firmware,
     Ram,
     Timer,
     Steps,
@@ -212,7 +279,12 @@ pub enum Field {
     Snapshot,
 }
 
-pub const FIELDS: [Field; 10] = [
+pub const FIELDS: [Field; 15] = [
+    Field::OpenSbi,
+    Field::Kernel,
+    Field::Initrd,
+    Field::BootArgs,
+    Field::Firmware,
     Field::Ram,
     Field::Timer,
     Field::Steps,
@@ -238,6 +310,11 @@ pub enum Kind {
 impl Field {
     pub fn label(self) -> &'static str {
         match self {
+            Field::OpenSbi => "Boot with OpenSBI",
+            Field::Kernel => "  Kernel",
+            Field::Initrd => "  Initramfs",
+            Field::BootArgs => "  Kernel arguments",
+            Field::Firmware => "  OpenSBI firmware",
             Field::Ram => "RAM size",
             Field::Timer => "Timer runs on",
             Field::Steps => "Instructions per tick",
@@ -253,16 +330,21 @@ impl Field {
 
     pub fn kind(self) -> Kind {
         match self {
-            Field::Ram | Field::Steps | Field::DiskSize | Field::Volume => Kind::Text,
-            Field::Disk | Field::Wav | Field::Snapshot => Kind::Path,
-            Field::Audio | Field::Autorun => Kind::Bool,
+            Field::Ram | Field::Steps | Field::DiskSize | Field::Volume | Field::BootArgs => Kind::Text,
+            Field::Disk | Field::Wav | Field::Snapshot | Field::Kernel | Field::Initrd | Field::Firmware => Kind::Path,
+            Field::Audio | Field::Autorun | Field::OpenSbi => Kind::Bool,
             Field::Timer => Kind::Choice,
         }
     }
 
     pub fn help(self) -> &'static str {
         match self {
-            Field::Ram => "e.g. 16M, 64M, 1G. Changing it restarts the machine.",
+            Field::OpenSbi => "Boot a kernel under OpenSBI firmware instead of running one program. Choose it below. A small RAM size becomes 128M.",
+            Field::Kernel => "The kernel to boot: a RISC-V Linux Image, an ELF file or a flat binary (loaded at 0x80200000). Browse with F4.",
+            Field::Initrd => "An initial RAM disk (a cpio archive) for the kernel; empty for none.",
+            Field::BootArgs => "The kernel's command line (console=ttyS0 sends its messages to the UART).",
+            Field::Firmware => "The OpenSBI fw_dynamic binary. Empty finds it where QEMU or the distribution put it.",
+            Field::Ram => "e.g. 16M, 64M, 1G. Changing it restarts the machine. A kernel needs 64M or more.",
             Field::Timer => "Host clock follows real time; instruction count is repeatable. Restarts the machine.",
             Field::Steps => "Only with the instruction count timer: how many instructions make one tick.",
             Field::Disk => "A disk image to attach (empty for none). Takes effect at once, without a restart.",
@@ -278,6 +360,7 @@ impl Field {
     /// Is the field in use with the other values as they are?
     pub fn enabled(self, s: &Settings) -> bool {
         match self {
+            Field::Kernel | Field::Initrd | Field::BootArgs | Field::Firmware => s.opensbi,
             Field::Steps => s.steps_timer,
             Field::DiskSize => !s.disk.trim().is_empty(),
             _ => true,
@@ -302,6 +385,10 @@ impl SettingsDlg {
 
     pub fn text_mut(&mut self, f: Field) -> Option<&mut String> {
         Some(match f {
+            Field::Kernel => &mut self.s.kernel,
+            Field::Initrd => &mut self.s.initrd,
+            Field::BootArgs => &mut self.s.boot_args,
+            Field::Firmware => &mut self.s.firmware,
             Field::Ram => &mut self.s.ram,
             Field::Steps => &mut self.s.steps_per_tick,
             Field::Volume => &mut self.s.volume,
@@ -315,6 +402,11 @@ impl SettingsDlg {
 
     pub fn value(&self, f: Field) -> String {
         match f {
+            Field::Kernel => self.s.kernel.clone(),
+            Field::Initrd => self.s.initrd.clone(),
+            Field::BootArgs => self.s.boot_args.clone(),
+            Field::Firmware => self.s.firmware.clone(),
+            Field::OpenSbi => if self.s.opensbi { "yes" } else { "no" }.into(),
             Field::Ram => self.s.ram.clone(),
             Field::Steps => self.s.steps_per_tick.clone(),
             Field::Volume => self.s.volume.clone(),
@@ -331,6 +423,13 @@ impl SettingsDlg {
     /// Flip a yes/no field or switch a choice.
     pub fn toggle(&mut self, f: Field) {
         match f {
+            Field::OpenSbi => {
+                self.s.opensbi = !self.s.opensbi;
+                // a kernel does not fit in the default 16M: make room, where the user can see it
+                if self.s.opensbi && parse_ram(&self.s.ram).is_ok_and(|r| r < 64 << 20) {
+                    self.s.ram = BOOT_RAM.into();
+                }
+            }
             Field::Audio => self.s.audio_play = !self.s.audio_play,
             Field::Autorun => self.s.autorun = !self.s.autorun,
             Field::Timer => self.s.steps_timer = !self.s.steps_timer,

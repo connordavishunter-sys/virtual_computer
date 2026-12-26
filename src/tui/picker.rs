@@ -13,12 +13,15 @@ pub enum Purpose {
     SettingsDisk,
     SettingsWav,
     SettingsSnapshot,
+    SettingsKernel,
+    SettingsInitrd,
+    SettingsFirmware,
 }
 
 impl Purpose {
     /// May the name be a file that does not exist yet?
     pub fn allows_new(self) -> bool {
-        !matches!(self, Purpose::Program | Purpose::LoadSnapshot)
+        !matches!(self, Purpose::Program | Purpose::LoadSnapshot | Purpose::SettingsKernel | Purpose::SettingsInitrd | Purpose::SettingsFirmware)
     }
 }
 
