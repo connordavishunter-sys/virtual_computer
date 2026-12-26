@@ -177,7 +177,7 @@ fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, title_x: &[u16], hits: &m
     let x = title_x[ms.menu].min(area.right().saturating_sub(w));
     let r = Rect::new(x, area.y + 1, w, h);
     f.render_widget(Clear, r);
-    let block = Block::bordered().style(th.bar).border_style(th.bar);
+    let block = Block::bordered().border_type(BorderType::Rounded).style(th.bar).border_style(th.bar);
     let inner = block.inner(r);
     f.render_widget(block, r);
     for (i, item) in def.items.iter().enumerate() {
@@ -186,7 +186,7 @@ fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, title_x: &[u16], hits: &m
             break;
         }
         let Some(a) = item.action else {
-            f.render_widget(Paragraph::new("─".repeat(inner.width as usize)).style(th.bar), row);
+            f.render_widget(Paragraph::new("─".repeat(inner.width as usize)).style(th.bar_off), row);
             continue;
         };
         let on = app.enabled(a);
@@ -210,7 +210,10 @@ fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, title_x: &[u16], hits: &m
         } else {
             spans.push(Span::raw(item.label));
         }
-        spans.push(Span::raw(format!("{}  {:>key_w$} ", " ".repeat(label_w - cs.len()), item.key)));
+        // the key is quieter than the name, unless the row is the lit one
+        let key_style = if on && ms.item != i { Style::new().add_modifier(Modifier::DIM) } else { Style::new() };
+        spans.push(Span::raw(" ".repeat(label_w - cs.len() + 2)));
+        spans.push(Span::styled(format!("{:>key_w$} ", item.key), key_style));
         f.render_widget(Paragraph::new(Line::from(spans)).style(style), row);
         if on {
             hits.push((row, Hit::MenuItem(ms.menu, i)));
@@ -1203,7 +1206,7 @@ fn draw_context(f: &mut Frame, th: &Theme, area: Rect, c: &Context, hits: &mut H
     let h = (c.items.len() as u16 + 2).min(area.height);
     let r = Rect::new(c.x.min(area.right().saturating_sub(w)).max(area.x), c.y.min(area.bottom().saturating_sub(h)).max(area.y), w, h);
     f.render_widget(Clear, r);
-    let block = Block::bordered().style(th.bar).border_style(th.bar);
+    let block = Block::bordered().border_type(BorderType::Rounded).style(th.bar).border_style(th.bar);
     let inner = block.inner(r);
     f.render_widget(block, r);
     for (i, (label, _, usable)) in c.items.iter().enumerate() {
@@ -1245,15 +1248,25 @@ fn draw_palette(f: &mut Frame, th: &Theme, area: Rect, p: &mut Palette, items: &
     if items.is_empty() {
         f.render_widget(Paragraph::new(" nothing matches").style(th.dim), Rect::new(inner.x, inner.y + 1, inner.width, 1));
     }
+    let menu_w = items.iter().map(|i| i.menu.chars().count()).max().unwrap_or(0);
     for (n, it) in items.iter().enumerate().skip(p.scroll).take(rows) {
         let row = Rect::new(inner.x, inner.y + 1 + (n - p.scroll) as u16, inner.width, 1);
-        let name = format!(" {}: {}", it.menu, it.label);
+        // the menu names are right-aligned, so the colons and the commands line up
+        let name = format!(" {:>menu_w$}: {}", it.menu, it.label);
         let key_w = it.key.chars().count();
         let left = fit(&name, iw.saturating_sub(key_w + 2));
         let pad = " ".repeat(iw.saturating_sub(left.chars().count() + key_w + 1));
         let style = if n == p.sel { th.bar_lit } else { Style::new() };
         let key_style = if n == p.sel { th.bar_lit } else { th.dim };
-        f.render_widget(Paragraph::new(Line::from(vec![Span::styled(format!("{left}{pad}"), style), Span::styled(format!("{} ", it.key), key_style)])), row);
+        // "File: Open program": the menu part is quiet, so the command is what you read
+        let menu_len = (1 + menu_w + 2).min(left.chars().count());
+        let menu_part: String = left.chars().take(menu_len).collect();
+        let rest: String = left.chars().skip(menu_len).collect();
+        let menu_style = if n == p.sel { style } else { th.dim };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled(menu_part, menu_style), Span::styled(format!("{rest}{pad}"), style), Span::styled(format!("{} ", it.key), key_style)])),
+            row,
+        );
         hits.push((row, Hit::PaletteRow(n)));
     }
 }
