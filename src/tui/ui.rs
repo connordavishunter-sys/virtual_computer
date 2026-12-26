@@ -950,18 +950,21 @@ fn draw_screen(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits, hit: Hit) 
 /// A button; returns nothing, records its hit.
 fn button(f: &mut Frame, th: &Theme, hits: &mut Hits, r: Rect, label: &str, hit: Hit, primary: bool) {
     let style = if primary { th.bar_lit } else { th.bar };
-    f.render_widget(Paragraph::new(format!("[ {label} ]")).style(style), r);
+    f.render_widget(Paragraph::new(format!("  {label}  ")).style(style), r);
     hits.push((r, hit));
 }
 
 fn begin_dialog(f: &mut Frame, th: &Theme, area: Rect, hits: &mut Hits, r: Rect, title: &str) -> Rect {
     hits.push((area, Hit::Backdrop));
     hits.push((r, Hit::Dialog));
+    // what is behind a dialog is dimmed, so it is clear what has the keyboard
+    f.buffer_mut().set_style(area, Style::new().add_modifier(Modifier::DIM));
     f.render_widget(Clear, r);
-    let block = Block::bordered().title(format!(" {title} ")).border_style(th.dialog);
+    let block = Block::bordered().border_type(BorderType::Rounded).title(Span::styled(format!(" {title} "), th.title_focus)).border_style(th.dialog);
     let inner = block.inner(r);
     f.render_widget(block, r);
-    inner
+    // a column of space at each side of the text
+    Rect::new(inner.x + 1.min(inner.width / 2), inner.y, inner.width.saturating_sub(2), inner.height)
 }
 
 /// `text` after `label`, with the cursor (the character under it, or a space after the end) reversed.
@@ -1001,7 +1004,7 @@ fn draw_picker(f: &mut Frame, th: &Theme, area: Rect, p: &mut Picker, hits: &mut
         let size = if e.dir { String::new() } else { crate::util::format_bytes(e.size) };
         let text = format!("{:<name_w$} {:>9}", fit(&shown, name_w), size);
         let base = if e.dir { th.accent.add_modifier(Modifier::BOLD) } else { Style::new() };
-        let style = if n == p.sel { base.add_modifier(Modifier::REVERSED) } else { base };
+        let style = if n == p.sel { th.bar_lit } else { base };
         f.render_widget(Paragraph::new(text).style(style), row);
         hits.push((row, Hit::PickRow(n)));
     }
@@ -1028,6 +1031,8 @@ fn draw_picker(f: &mut Frame, th: &Theme, area: Rect, p: &mut Picker, hits: &mut
 /// A line of the settings dialog: a heading, or a field (its place in `FIELDS`).
 enum SetRow {
     Head(&'static str),
+    /// A blank line between groups.
+    Gap,
     Field(usize),
 }
 
@@ -1037,7 +1042,8 @@ fn draw_settings(f: &mut Frame, th: &Theme, area: Rect, d: &SettingsDlg, hits: &
         .enumerate()
         .flat_map(|(i, fld)| {
             let head = (i == 0 || FIELDS[i - 1].group() != fld.group()).then(|| SetRow::Head(fld.group()));
-            head.into_iter().chain(std::iter::once(SetRow::Field(i)))
+            let gap = (i > 0 && head.is_some()).then_some(SetRow::Gap);
+            gap.into_iter().chain(head).chain(std::iter::once(SetRow::Field(i)))
         })
         .collect();
     let w = area.width.saturating_sub(4).clamp(40, 74);
@@ -1053,16 +1059,21 @@ fn draw_settings(f: &mut Frame, th: &Theme, area: Rect, d: &SettingsDlg, hits: &
     if first > 0 && first == sel_row && matches!(rows[first - 1], SetRow::Head(_)) {
         first -= 1;
     }
+    // no blank line at the top of the list
+    if first < sel_row && matches!(rows[first], SetRow::Gap) {
+        first += 1;
+    }
     for (n, row_def) in rows.iter().enumerate().skip(first).take(visible) {
         let y = inner.y + (n - first) as u16;
         let row = Rect::new(inner.x, y, inner.width, 1);
         let i = match row_def {
             SetRow::Head(name) => {
-                let text = format!("── {name} ");
-                let fill = iw.saturating_sub(text.chars().count());
-                f.render_widget(Paragraph::new(format!("{text}{}", "─".repeat(fill))).style(th.dim), row);
+                let fill = iw.saturating_sub(name.chars().count() + 4);
+                let line = Line::from(vec![Span::styled("── ", th.border), Span::styled(*name, th.accent), Span::styled(format!(" {}", "─".repeat(fill)), th.border)]);
+                f.render_widget(Paragraph::new(line), row);
                 continue;
             }
+            SetRow::Gap => continue,
             SetRow::Field(i) => *i,
         };
         let fld = FIELDS[i];
@@ -1079,7 +1090,7 @@ fn draw_settings(f: &mut Frame, th: &Theme, area: Rect, d: &SettingsDlg, hits: &
         };
         let lstyle = match (on, sel) {
             (false, _) => th.dim,
-            (true, true) => Style::new().add_modifier(Modifier::BOLD),
+            (true, true) => th.accent.add_modifier(Modifier::BOLD),
             (true, false) => Style::new(),
         };
         // a mark after the name says that changing it restarts the machine
@@ -1109,7 +1120,7 @@ fn draw_settings(f: &mut Frame, th: &Theme, area: Rect, d: &SettingsDlg, hits: &
         }
         if browse_w > 0 {
             let b = Rect::new(inner.right() - browse_w as u16 + 1, y, browse_w as u16 - 1, 1);
-            f.render_widget(Paragraph::new("[Browse]").style(if on { th.bar } else { th.dim }), b);
+            f.render_widget(Paragraph::new(" Browse ").style(if on { th.bar } else { th.dim }), b);
             if on {
                 hits.push((b, Hit::SetBrowse(i)));
             }

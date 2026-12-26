@@ -487,7 +487,7 @@ fn the_settings_dialog_checks_values_applies_them_and_remembers_them() {
     wait(&mut app, "the first frame", |a| a.snap.as_ref().is_some_and(|s| s.ram == 16 << 20));
     app.do_action(Action::Settings);
     let s = screen(&mut app);
-    for label in ["RAM size", "Timer runs on", "Disk image", "Play sound", "Snapshot file", "[Browse]"] {
+    for label in ["RAM size", "Timer runs on", "Disk image", "Play sound", "Snapshot file", "Browse"] {
         assert!(has(&s, label), "{label}: {s}");
     }
     // a bad value is reported and the dialog stays open (the dialog opens on its first field, which
