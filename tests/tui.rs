@@ -30,6 +30,9 @@ fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("pebble-tui-config-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::env::set_var("PEBBLE_CONFIG", d.join("config"));
+        // `auto` colours depend on the terminal; the tests expect the 16-colour theme
+        std::env::remove_var("COLORTERM");
+        std::env::remove_var("NO_COLOR");
     });
     let d = std::env::temp_dir().join(format!("pebble-tui-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -1723,7 +1726,8 @@ fn the_colours_are_a_setting_and_mono_has_none() {
     assert!(matches!(&app.modal, Modal::Settings(d) if d.field() == pebble::tui::settings::Field::Theme));
     let s = screen(&mut app);
     assert!(has(&s, "Colours") && has(&s, "< mono >"), "{s}");
-    press(&mut app, KeyCode::Right); // mono -> custom (no file: said so, and dark is used)
+    press(&mut app, KeyCode::Right); // mono -> dusk
+    press(&mut app, KeyCode::Right); // -> custom (no file: said so, and dark is used)
     press(&mut app, KeyCode::Right); // -> auto
     press(&mut app, KeyCode::Right); // -> dark
     press(&mut app, KeyCode::Right); // -> light

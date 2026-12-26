@@ -198,10 +198,12 @@ or the keyboard.
   registers, numbers and branch targets; memory and registers dim zeros and mark what the last step changed. A frame on
   the display is averaged down to fit the pane (or enlarged by whole times when it is small), and the title says by how
   much. The welcome screen lists the last programs opened (`1` to `9`, or click) and a button for the kernel in the
-  settings (`b`). File > Settings > Colours picks `auto`, `dark`, `light`, `contrast` (bold, for hard-to-read screens) or
-  `mono` (no colour at all; `auto` is `mono` when `NO_COLOR` is set) or `custom`. A choice shows at once behind
+  settings (`b`). File > Settings > Colours picks `auto`, `dark`, `light`, `contrast` (bold, for hard-to-read screens),
+  `mono` (no colour at all), `dusk` (24-bit colour with a muted palette and a dark menu bar, for dark terminals)
+  or `custom`. `auto` is `mono` when `NO_COLOR` is set, `dusk` when `$COLORTERM` is `truecolor` or `24bit`, and `dark`
+  otherwise. A choice shows at once behind
   the dialog, and Cancel puts the old colours back. `custom` reads the file `theme` next to the settings file:
-  `name = style` lines, `#` for comments, and `base = dark` (or light, contrast, mono) to start from one of the
+  `name = style` lines, `#` for comments, and `base = dark` (or light, contrast, mono, dusk) to start from one of the
   built-in themes. A style is a colour (a name like `cyan` or `lightred`, a number 0-255 or `#rrggbb`), then
   optionally `on` and a background colour, then any of `bold dim italic underline reverse`, as in
   `border_focus = #ff8800 bold` or `bar = black on gray`. The names are `bar bar_lit bar_off dim err warn border

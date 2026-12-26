@@ -154,10 +154,12 @@ fn draw_menubar(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits, title_x: 
         title_x.push(x);
         x += w;
     }
-    let right = format!("Pebble {} ", env!("CARGO_PKG_VERSION"));
-    let rw = right.chars().count() as u16;
+    // the name and version at the right: the name plain, the version quiet
+    let (name, version) = ("Pebble ", format!("{} ", env!("CARGO_PKG_VERSION")));
+    let rw = (name.len() + version.chars().count()) as u16;
     if area.width > x - area.x + rw + 1 {
-        f.render_widget(Paragraph::new(right).style(th.bar), Rect::new(area.right() - rw, area.y, rw, 1));
+        let line = Line::from(vec![Span::styled(name, th.bar), Span::styled(version, th.bar_off)]);
+        f.render_widget(Paragraph::new(line), Rect::new(area.right() - rw, area.y, rw, 1));
     }
 }
 

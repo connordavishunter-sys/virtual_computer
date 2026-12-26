@@ -10,8 +10,9 @@ use ratatui::style::{Color, Modifier, Style};
 use std::path::Path;
 use std::str::FromStr;
 
-/// The names a theme can be chosen by (`auto` is `dark`, or `mono` when `NO_COLOR` is set).
-pub const THEMES: [&str; 6] = ["auto", "dark", "light", "contrast", "mono", "custom"];
+/// The names a theme can be chosen by. `auto` is `mono` when `NO_COLOR` is set, else `dusk` when `$COLORTERM`
+/// says the terminal does 24-bit colour (`truecolor` or `24bit`), else `dark`.
+pub const THEMES: [&str; 7] = ["auto", "dark", "light", "contrast", "mono", "dusk", "custom"];
 
 /// The name the file of a `custom` theme has, next to the settings file.
 pub const CUSTOM_FILE: &str = "theme";
@@ -67,6 +68,11 @@ const fn on(f: Color, b: Color) -> Style {
     Style::new().fg(f).bg(b)
 }
 
+/// A 24-bit colour from `0xRRGGBB`.
+const fn rgb(hex: u32) -> Color {
+    Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
 const GREY: Color = Color::Indexed(245);
 const FAINT: Color = Color::Indexed(240);
 
@@ -78,8 +84,20 @@ impl Theme {
             "light" => Theme::light(),
             "contrast" => Theme::contrast(),
             "mono" => Theme::mono(),
-            _ if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) => Theme::mono(),
-            _ => Theme::dark(),
+            "dusk" => Theme::dusk(),
+            _ => Theme::auto(std::env::var_os("NO_COLOR").as_deref(), std::env::var("COLORTERM").ok().as_deref()),
+        }
+    }
+
+    /// What `auto` stands for: `mono` when `NO_COLOR` is set (and not empty), else `dusk` when
+    /// `COLORTERM` says the terminal does 24-bit colour, else `dark`.
+    fn auto(no_color: Option<&std::ffi::OsStr>, colorterm: Option<&str>) -> Theme {
+        if no_color.is_some_and(|v| !v.is_empty()) {
+            Theme::mono()
+        } else if matches!(colorterm, Some("truecolor" | "24bit")) {
+            Theme::dusk()
+        } else {
+            Theme::dark()
         }
     }
 
@@ -101,7 +119,7 @@ impl Theme {
     }
 
     /// A theme from text: one `name = style` per line, `#` for comments. `base = dark` (or light, contrast,
-    /// mono) starts from one of the built-in themes, and should come first; the default base is `dark`.
+    /// mono, dusk) starts from one of the built-in themes, and should come first; the default base is `dark`.
     /// A style is a colour (a name like `cyan` or `lightred`, a number 0-255, or `#rrggbb`), then
     /// optionally `on` and a background, then any of bold, dim, italic, underline, reverse. For example:
     /// `border_focus = #ff8800 bold` or `bar = black on gray`.
@@ -117,8 +135,8 @@ impl Theme {
             let (name, value) = (name.trim(), value.trim());
             if name == "base" {
                 t = match value {
-                    "dark" | "light" | "contrast" | "mono" => Theme::named(value),
-                    _ => return Err(at(format!("base is dark, light, contrast or mono, not `{value}`"))),
+                    "dark" | "light" | "contrast" | "mono" | "dusk" => Theme::named(value),
+                    _ => return Err(at(format!("base is dark, light, contrast, mono or dusk, not `{value}`"))),
                 };
                 continue;
             }
@@ -197,6 +215,48 @@ impl Theme {
             target: fg(Color::Yellow),
             hint_label: fg(Color::Gray),
             pill: [on(Color::Black, Color::Yellow), on(Color::Black, Color::Green), on(Color::Black, Color::Cyan), on(Color::Black, Color::Red)],
+        }
+    }
+
+    /// A true-colour theme for dark terminals: a muted blue-grey palette with one accent, where `dark`
+    /// uses whatever the terminal's 16 colours happen to be. The menu bar and the dialogs are a dark
+    /// surface a step lighter than the panes, not a bright bar, so the eye goes to the code and the
+    /// pane that has the keyboard. Only the foreground of a pane is set, so the terminal's own
+    /// background shows through (a dark one is assumed).
+    pub fn dusk() -> Theme {
+        let surface = rgb(0x262b3d);
+        let text = rgb(0xa9b1d6);
+        let accent = rgb(0x7aa2f7);
+        let ink = rgb(0x16161e);
+        let faint = rgb(0x464d6b);
+        let red = rgb(0xf7768e);
+        let amber = rgb(0xe0af68);
+        let green = rgb(0x9ece6a);
+        let cyan = rgb(0x7dcfff);
+        Theme {
+            bar: on(text, surface),
+            bar_lit: on(ink, accent).add_modifier(Modifier::BOLD),
+            bar_off: on(rgb(0x565f89), surface),
+            dim: fg(rgb(0x6c7498)),
+            err: fg(red),
+            warn: fg(amber),
+            border: fg(rgb(0x3b4261)),
+            border_focus: fg(accent),
+            title_focus: fg(accent).add_modifier(Modifier::BOLD),
+            dialog: fg(accent),
+            accent: fg(cyan),
+            changed: fg(amber).add_modifier(Modifier::BOLD),
+            zero: fg(faint),
+            pc: fg(green).add_modifier(Modifier::BOLD),
+            pc_fault: fg(red).add_modifier(Modifier::BOLD),
+            label: fg(amber),
+            bp: fg(red),
+            mnemonic: fg(accent),
+            reg: fg(rgb(0x73daca)),
+            imm: fg(rgb(0xbb9af7)),
+            target: fg(amber),
+            hint_label: fg(rgb(0x8f98bd)),
+            pill: [on(ink, amber), on(ink, green), on(ink, cyan), on(ink, red)],
         }
     }
 
@@ -363,6 +423,18 @@ mod tests {
         assert_eq!(seen, THEMES);
         assert_eq!(Theme::cycle("auto", false), "custom");
         assert_eq!(Theme::named("nonsense"), Theme::named("auto"));
+    }
+
+    #[test]
+    fn auto_is_mono_without_colour_dusk_with_true_colour_and_dark_otherwise() {
+        use std::ffi::OsStr;
+        let auto = Theme::auto;
+        assert_eq!(auto(None, None), Theme::dark());
+        assert_eq!(auto(None, Some("256color")), Theme::dark());
+        assert_eq!(auto(None, Some("truecolor")), Theme::dusk());
+        assert_eq!(auto(None, Some("24bit")), Theme::dusk());
+        assert_eq!(auto(Some(OsStr::new("1")), Some("truecolor")), Theme::mono(), "NO_COLOR wins");
+        assert_eq!(auto(Some(OsStr::new("")), Some("truecolor")), Theme::dusk(), "an empty NO_COLOR does not count");
     }
 
     #[test]
