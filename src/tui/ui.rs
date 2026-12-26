@@ -679,6 +679,17 @@ fn is_flow(mnemonic: &str) -> bool {
     matches!(m, "j" | "jal" | "call" | "tail" | "beq" | "bne" | "blt" | "bge" | "bltu" | "bgeu" | "bgt" | "ble" | "bgtu" | "bleu" | "beqz" | "bnez" | "bltz" | "bgez" | "blez" | "bgtz")
 }
 
+/// The address a branch or jump goes to, when the instruction says it as a number.
+fn branch_target(text: &str) -> Option<u64> {
+    let (mn, rest) = text.split_once(' ')?;
+    if !is_flow(mn) {
+        return None;
+    }
+    let last = rest.rsplit([' ', ',']).next()?;
+    let n = u64::from_str_radix(last.strip_prefix("0x")?, 16).ok()?;
+    (n >= 0x1000).then_some(n)
+}
+
 /// An instruction's text in colours: the mnemonic, registers, numbers, and the address a branch or jump goes to.
 fn dis_spans(text: &str, th: &Theme) -> Vec<Span<'static>> {
     let (mn, rest) = text.split_once(' ').unwrap_or((text, ""));
@@ -758,7 +769,15 @@ fn draw_disasm(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             spans.push(Span::styled(format!("{}  ", r.hex), th.zero));
             spans.extend(dis_spans(&r.text, &th));
         }
+        // where a branch or jump goes, by name when there is a symbol near it
+        if let Some(name) = branch_target(&r.text).map(|t| app.symbols.describe(t)).and_then(|d| d.split_once(' ').map(|(_, n)| n.to_string())) {
+            spans.push(Span::styled(format!("  {name}"), if at_pc { pc_style } else { th.dim }));
+        }
         let mut line = Line::from(spans);
+        if at_pc {
+            // the whole row, so the pc is easy to find (the theme decides whether that is a background)
+            line = line.style(pc_style);
+        }
         if cursor {
             line = line.style(Style::new().add_modifier(Modifier::REVERSED));
         }
@@ -777,10 +796,11 @@ fn draw_memory(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     let block = pane(&th, format!(" Memory @ {:#x} ", app.mem_addr), focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    // as many bytes to a row as fit: 12 columns of address and gaps, and 4 for each byte (hex and text)
+    // as many bytes to a row as fit: 12 columns of address and gaps, 4 for each byte (hex and text),
+    // and an extra space between groups of 8 bytes
     app.mem_bpr = match inner.width as usize {
-        w if w >= 12 + 4 * 32 => 32,
-        w if w >= 12 + 4 * 16 => 16,
+        w if w >= 12 + 4 * 32 + 3 => 32,
+        w if w >= 12 + 4 * 16 + 1 => 16,
         _ => 8,
     };
     app.mem_rows = (inner.height as usize).max(1);
@@ -801,11 +821,14 @@ fn draw_memory(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                 let style = if changed { th.changed } else if b == 0 { th.zero } else { Style::new() };
                 spans.push(Span::styled(format!("{b:02x}"), style));
                 if i + 1 < bpr {
-                    spans.push(Span::raw(" "));
+                    spans.push(Span::raw(if (i + 1) % 8 == 0 { "  " } else { " " }));
                 }
             }
-            // a short last row keeps the text column where it is
-            spans.push(Span::raw(" ".repeat((bpr - chunk.len()) * 3 + 2)));
+            // a short last row keeps the text column where it is, with a rule in front of it
+            let missing = bpr - chunk.len();
+            let missing_gaps = (bpr - 1) / 8 - chunk.len().saturating_sub(1) / 8;
+            spans.push(Span::raw(" ".repeat(missing * 3 + missing_gaps)));
+            spans.push(Span::styled(" │ ", th.border));
             for &b in chunk {
                 let printable = (0x20..0x7f).contains(&b);
                 spans.push(Span::styled(if printable { (b as char).to_string() } else { ".".to_string() }, if printable { Style::new() } else { th.zero }));
@@ -1291,6 +1314,17 @@ mod tests {
         assert_eq!(human(1_234_567), "1.2M");
         assert_eq!(human(3_200_000_000), "3.2G");
         assert_eq!(human(u64::MAX).chars().last(), Some('G'));
+    }
+
+    #[test]
+    fn a_branch_says_where_it_goes_only_when_the_address_is_a_number() {
+        assert_eq!(branch_target("beq t1, zero, 0x80000020"), Some(0x8000_0020));
+        assert_eq!(branch_target("jal ra, 0x80000100"), Some(0x8000_0100));
+        assert_eq!(branch_target("j 0x80000008"), Some(0x8000_0008));
+        assert_eq!(branch_target("jalr ra, 8(t0)"), None, "a register and an offset, not an address");
+        assert_eq!(branch_target("addi sp, sp, 0x10000"), None, "not a branch");
+        assert_eq!(branch_target("beq a0, a1, 0x10"), None, "an offset, not an address");
+        assert_eq!(branch_target("ret"), None);
     }
 
     #[test]
