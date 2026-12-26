@@ -5,6 +5,7 @@ use super::machine::{lock, Backend, Cmd, DiskSpec, MachineConfig, Program, RunSt
 use super::input;
 use super::picker::{Outcome, Picker, Purpose};
 use super::settings::{Field, Kind, Settings, SettingsDlg, FIELDS};
+use super::theme::Theme;
 use crate::audio::Volume;
 use crate::disasm::reg_name;
 use crate::platform::RAM_BASE;
@@ -190,6 +191,10 @@ pub enum Hit {
     /// The address column of a disassembly row: click to toggle a breakpoint.
     DisGutter(u64),
     OpenProgramButton,
+    /// The welcome screen's button for the kernel in the settings.
+    BootButton,
+    /// One of the recent programs on the welcome screen.
+    Recent(usize),
     PickRow(usize),
     PickUp,
     PickOk,
@@ -298,6 +303,8 @@ pub struct App {
     pub symbols: Arc<Symbols>,
     pub snap: Option<Snapshot>,
     pub prev_regs: [u64; 32],
+    /// The memory pane's bytes before the last step, and where they were (changed ones are marked).
+    pub prev_mem: (u64, Vec<u8>),
     pub console: Console,
     /// Rows scrolled back from the newest console output.
     pub console_scroll: usize,
@@ -305,6 +312,7 @@ pub struct App {
     pub layout: Layout,
     /// The debugger shows only the focused pane, as big as the screen.
     pub zoom: bool,
+    pub theme: Theme,
     pub lower: Lower,
     pub mem_addr: u64,
     pub mem_rows: usize,
@@ -439,6 +447,7 @@ const MSG_TIME: Duration = Duration::from_secs(6);
 impl App {
     pub fn new(launch: Launch) -> Result<App, String> {
         let volume = launch.settings.volume_percent().unwrap_or(100);
+        let theme = Theme::named(&launch.settings.theme);
         let mut app = App {
             active: launch.settings.clone(),
             settings: launch.settings,
@@ -449,11 +458,13 @@ impl App {
             symbols: Arc::new(Symbols::default()),
             snap: None,
             prev_regs: [0; 32],
+            prev_mem: (0, Vec::new()),
             console: Console::new(),
             console_scroll: 0,
             focus: Focus::Console,
             layout: Layout::Debugger,
             zoom: false,
+            theme,
             lower: Lower::Memory,
             mem_addr: RAM_BASE,
             mem_rows: 8,
@@ -627,6 +638,9 @@ impl App {
         }
         self.focus = Focus::Console;
         self.say(format!("loaded {name}"));
+        // the welcome screen offers it again next time
+        self.settings.remember(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy());
+        let _ = self.save_settings();
         Ok(())
     }
 
@@ -671,8 +685,10 @@ impl App {
             }
             if new.state == RunState::Running {
                 self.prev_regs = new.regs;
+                self.prev_mem = (new.mem_addr, new.mem.clone());
             } else if new.steps != old.steps {
                 self.prev_regs = old.regs;
+                self.prev_mem = (old.mem_addr, old.mem.clone());
             }
         }
         if new.fb.is_some() && !self.fb_seen {
@@ -1020,6 +1036,7 @@ impl App {
             return;
         }
         let new = dlg.s;
+        self.theme = Theme::named(&new.theme);
         if let Ok(v) = new.volume_percent() {
             self.volume.store(v, Ordering::Relaxed); // takes effect at once, no restart
         }
@@ -1119,8 +1136,11 @@ impl App {
             _ => {}
         }
         if self.backend.is_none() {
-            if k.code == KeyCode::Enter {
-                self.do_action(Action::OpenProgram);
+            match k.code {
+                KeyCode::Enter => self.do_action(Action::OpenProgram),
+                KeyCode::Char('b') if self.settings.boots() => self.do_action(Action::BootKernel),
+                KeyCode::Char(c @ '1'..='9') if !ctrl && !alt => self.open_recent(c as usize - '1' as usize),
+                _ => {}
             }
             return;
         }
@@ -1354,7 +1374,8 @@ impl App {
                     KeyCode::Enter => return self.apply_settings(d),
                     KeyCode::Tab | KeyCode::Down => d.move_sel(1),
                     KeyCode::BackTab | KeyCode::Up => d.move_sel(-1),
-                    KeyCode::Left | KeyCode::Right if f.kind() == Kind::Choice || f.kind() == Kind::Bool => d.toggle(f),
+                    KeyCode::Left if f.kind() == Kind::Choice || f.kind() == Kind::Bool => d.toggle_dir(f, false),
+                    KeyCode::Right if f.kind() == Kind::Choice || f.kind() == Kind::Bool => d.toggle_dir(f, true),
                     KeyCode::Char(' ') if f.kind() == Kind::Choice || f.kind() == Kind::Bool => d.toggle(f),
                     KeyCode::F(4) => return self.browse_setting(d),
                     KeyCode::Char('b') if ctrl => return self.browse_setting(d),
@@ -1364,6 +1385,20 @@ impl App {
                 }
                 self.modal = Modal::Settings(d);
             }
+        }
+    }
+
+    /// Open the `i`th recent program (a file that is gone is said so, and dropped from the list).
+    fn open_recent(&mut self, i: usize) {
+        let Some(path) = self.settings.recent.get(i).cloned() else { return };
+        if !Path::new(&path).is_file() {
+            self.settings.recent.remove(i);
+            let _ = self.save_settings();
+            self.fail(format!("{path}: no such file any more"));
+            return;
+        }
+        if let Err(e) = self.load_program(Path::new(&path), None) {
+            self.fail(e);
         }
     }
 
@@ -1475,6 +1510,8 @@ impl App {
                 self.send(Cmd::Break(addr, on));
             }
             Some(Hit::OpenProgramButton) => self.do_action(Action::OpenProgram),
+            Some(Hit::BootButton) => self.do_action(Action::BootKernel),
+            Some(Hit::Recent(i)) => self.open_recent(i),
             _ => {}
         }
     }

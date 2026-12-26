@@ -7,23 +7,16 @@ use super::input;
 use super::machine::{Fb, RunState};
 use super::picker::Picker;
 use super::settings::{Kind, SettingsDlg, FIELDS};
+use super::theme::Theme;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 type Hits = Vec<(Rect, Hit)>;
 
-const BAR: Style = Style::new().fg(Color::Black).bg(Color::Gray);
-const BAR_LIT: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
-const DIM: Style = Style::new().fg(Color::DarkGray);
 const REV: Style = Style::new().add_modifier(Modifier::REVERSED);
-const ERR: Style = Style::new().fg(Color::Red);
-
-fn border(focused: bool) -> Style {
-    Style::new().fg(if focused { Color::Cyan } else { Color::DarkGray })
-}
 
 /// `s` cut to `w` characters, with `…` where it was cut.
 fn fit(s: &str, w: usize) -> String {
@@ -49,6 +42,17 @@ fn fit_end(s: &str, w: usize) -> String {
     }
 }
 
+/// A pane's frame. The one that has the keyboard has a heavy border and a bold title as well as a
+/// colour, so it can be told from the others on a screen with no colours.
+fn pane<'a>(th: &Theme, title: impl Into<String>, focused: bool) -> Block<'a> {
+    let title = title.into();
+    if focused {
+        Block::bordered().border_type(BorderType::Thick).border_style(th.border_focus).title(Span::styled(title, th.title_focus))
+    } else {
+        Block::bordered().border_style(th.border).title(title)
+    }
+}
+
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let (w, h) = (w.min(area.width), h.min(area.height));
     Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
@@ -61,6 +65,7 @@ fn rect_in(r: Rect, x: u16, y: u16, w: u16) -> Rect {
 pub fn draw(f: &mut Frame, app: &mut App) {
     let mut hits: Hits = Vec::new();
     let area = f.area();
+    let th = app.theme;
     let [bar, main, status, hint] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let mut title_x = Vec::new();
     draw_menubar(f, app, bar, &mut hits, &mut title_x);
@@ -82,23 +87,23 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.modal = match modal {
         Modal::None => Modal::None,
         Modal::Picker(mut p, ret) => {
-            draw_picker(f, area, &mut p, &mut hits);
+            draw_picker(f, &th, area, &mut p, &mut hits);
             Modal::Picker(p, ret)
         }
         Modal::Settings(d) => {
-            draw_settings(f, area, &d, &mut hits);
+            draw_settings(f, &th, area, &d, &mut hits);
             Modal::Settings(d)
         }
         Modal::Prompt(p) => {
-            draw_prompt(f, area, &p, &mut hits);
+            draw_prompt(f, &th, area, &p, &mut hits);
             Modal::Prompt(p)
         }
         Modal::Message(mut m) => {
-            draw_message(f, area, &mut m, &mut hits);
+            draw_message(f, &th, area, &mut m, &mut hits);
             Modal::Message(m)
         }
         Modal::Confirm(c) => {
-            draw_confirm(f, area, &c, &mut hits);
+            draw_confirm(f, &th, area, &c, &mut hits);
             Modal::Confirm(c)
         }
     };
@@ -108,13 +113,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 // ------------------------------------------------------------------ chrome
 
 fn draw_menubar(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits, title_x: &mut Vec<u16>) {
-    f.render_widget(Paragraph::new("").style(BAR), area);
+    let th = app.theme;
+    f.render_widget(Paragraph::new("").style(th.bar), area);
     let mut x = area.x;
     for (i, m) in MENUS.iter().enumerate() {
         let w = m.title.chars().count() as u16 + 2;
         let r = Rect::new(x, area.y, w, 1);
         let lit = app.menu.is_some_and(|s| s.menu == i);
-        let base = if lit { BAR_LIT } else { BAR };
+        let base = if lit { th.bar_lit } else { th.bar };
         let mut chars = m.title.chars();
         let first = chars.next().map(String::from).unwrap_or_default();
         let line = Line::from(vec![
@@ -130,11 +136,12 @@ fn draw_menubar(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits, title_x: 
     let right = format!("Pebble {} ", env!("CARGO_PKG_VERSION"));
     let rw = right.chars().count() as u16;
     if area.width > x - area.x + rw + 1 {
-        f.render_widget(Paragraph::new(right).style(BAR), Rect::new(area.right() - rw, area.y, rw, 1));
+        f.render_widget(Paragraph::new(right).style(th.bar), Rect::new(area.right() - rw, area.y, rw, 1));
     }
 }
 
 fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, title_x: &[u16], hits: &mut Hits) {
+    let th = app.theme;
     let Some(ms) = app.menu else { return };
     let def = &MENUS[ms.menu];
     let label_w = def.items.iter().map(|i| i.label.chars().count()).max().unwrap_or(0);
@@ -145,7 +152,7 @@ fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, title_x: &[u16], hits: &m
     let x = title_x[ms.menu].min(area.right().saturating_sub(w));
     let r = Rect::new(x, area.y + 1, w, h);
     f.render_widget(Clear, r);
-    let block = Block::bordered().style(BAR).border_style(BAR);
+    let block = Block::bordered().style(th.bar).border_style(th.bar);
     let inner = block.inner(r);
     f.render_widget(block, r);
     for (i, item) in def.items.iter().enumerate() {
@@ -154,16 +161,16 @@ fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, title_x: &[u16], hits: &m
             break;
         }
         let Some(a) = item.action else {
-            f.render_widget(Paragraph::new("─".repeat(inner.width as usize)).style(BAR), row);
+            f.render_widget(Paragraph::new("─".repeat(inner.width as usize)).style(th.bar), row);
             continue;
         };
         let on = app.enabled(a);
         let style = if !on {
-            BAR.fg(Color::DarkGray)
+            th.bar_off
         } else if ms.item == i {
-            BAR_LIT
+            th.bar_lit
         } else {
-            BAR
+            th.bar
         };
         let mark = if app.checked(a) { '•' } else { ' ' };
         let text = format!("{mark} {:<label_w$}  {:>key_w$} ", item.label, item.key);
@@ -174,22 +181,23 @@ fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, title_x: &[u16], hits: &m
     }
 }
 
-fn state_label(s: &RunState) -> (String, Color) {
+fn state_label(s: &RunState, th: &Theme) -> (String, Style) {
     match s {
-        RunState::Paused => ("PAUSED".to_string(), Color::Yellow),
-        RunState::Running => ("RUNNING".to_string(), Color::Green),
-        RunState::Halted(c) => (format!("EXITED({c})"), Color::Cyan),
-        RunState::Faulted => ("FAULT".to_string(), Color::Red),
+        RunState::Paused => ("PAUSED".to_string(), th.pill[0]),
+        RunState::Running => ("RUNNING".to_string(), th.pill[1]),
+        RunState::Halted(c) => (format!("EXITED({c})"), th.pill[2]),
+        RunState::Faulted => ("FAULT".to_string(), th.pill[3]),
     }
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    let th = app.theme;
     let Some(snap) = &app.snap else {
-        let style = if app.msg_err { ERR } else { Style::new() };
+        let style = if app.msg_err { th.err } else { Style::new() };
         f.render_widget(Paragraph::new(format!(" {}", app.msg)).style(style), area);
         return;
     };
-    let (label, color) = state_label(&snap.state);
+    let (label, pill) = state_label(&snap.state, &th);
     let detail = if !app.msg.is_empty() {
         app.msg.clone()
     } else if !snap.why.is_empty() {
@@ -207,13 +215,13 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let rw = (right.chars().count() as u16).min(area.width / 2);
     let left_w = area.width.saturating_sub(rw) as usize;
     // an error, or the reason the machine faulted, stands out
-    let detail_style = if app.msg_err || (app.msg.is_empty() && snap.state == RunState::Faulted) { ERR } else { Style::new() };
+    let detail_style = if app.msg_err || (app.msg.is_empty() && snap.state == RunState::Faulted) { th.err } else { Style::new() };
     let line = Line::from(vec![
-        Span::styled(format!(" {label} "), Style::new().fg(Color::Black).bg(color)),
+        Span::styled(format!(" {label} "), pill),
         Span::styled(format!(" {}", fit(&detail, left_w.saturating_sub(label.len() + 4))), detail_style),
     ]);
     f.render_widget(Paragraph::new(line), area);
-    f.render_widget(Paragraph::new(fit(&right, rw as usize)).style(DIM), Rect::new(area.right() - rw, area.y, rw, 1));
+    f.render_widget(Paragraph::new(fit(&right, rw as usize)).style(th.dim), Rect::new(area.right() - rw, area.y, rw, 1));
 }
 
 /// "♪ ALSA default 80%  " while the machine's sound goes somewhere (and how often it has stuttered).
@@ -243,7 +251,16 @@ fn hints(app: &App) -> (Vec<Chip>, Vec<Chip>) {
         Modal::Message(_) => (vec![("Enter", "Close")], vec![]),
         Modal::Confirm(c) => (vec![("Y", c.yes), ("N", "Cancel")], vec![]),
         Modal::None if app.menu.is_some() => (vec![("Left/Right", "Menu"), ("Up/Down", "Item"), ("Enter", "Pick"), ("Esc", "Close")], vec![]),
-        Modal::None if app.snap.is_none() => (vec![("F3", "Open a program")], ALWAYS.to_vec()),
+        Modal::None if app.snap.is_none() => {
+            let mut v = vec![("F3", "Open a program")];
+            if app.settings.boots() {
+                v.push(("b", "Boot kernel"));
+            }
+            if !app.settings.recent.is_empty() {
+                v.push(("1-9", "Open recent"));
+            }
+            (v, ALWAYS.to_vec())
+        }
         Modal::None if app.focus == Focus::Console => {
             let mut v = vec![("", "keys go to the program"), ("F5", "Run"), ("F6", "Pause"), ("F7", "Step")];
             if app.layout == Lay::Debugger {
@@ -268,15 +285,16 @@ fn chip_width(c: &Chip) -> usize {
     }
 }
 
-fn chip_spans(c: &Chip) -> Vec<Span<'static>> {
+fn chip_spans(c: &Chip, th: &Theme) -> Vec<Span<'static>> {
     if c.0.is_empty() {
-        return vec![Span::styled(format!(" {} ", c.1), DIM)];
+        return vec![Span::styled(format!(" {} ", c.1), th.dim)];
     }
-    vec![Span::styled(format!(" {} ", c.0), BAR), Span::styled(format!(" {} ", c.1), Style::new().fg(Color::Gray))]
+    vec![Span::styled(format!(" {} ", c.0), th.bar), Span::styled(format!(" {} ", c.1), th.hint_label)]
 }
 
 /// The hint line: keys as little buttons. What does not fit is left out, the end of the list first.
 fn draw_hint(f: &mut Frame, app: &App, area: Rect) {
+    let th = app.theme;
     let (left, right) = hints(app);
     let width = area.width as usize;
     let mut right_w = 0;
@@ -297,43 +315,81 @@ fn draw_hint(f: &mut Frame, app: &App, area: Rect) {
             break;
         }
         used += w;
-        spans.extend(chip_spans(c));
+        spans.extend(chip_spans(c, &th));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
     if right_w > 0 {
-        let rs: Vec<Span> = right_keep.iter().flat_map(chip_spans).collect();
+        let rs: Vec<Span> = right_keep.iter().flat_map(|c| chip_spans(c, &th)).collect();
         f.render_widget(Paragraph::new(Line::from(rs)), Rect::new(area.right() - right_w as u16, area.y, right_w as u16, 1));
     }
 }
 
 fn draw_welcome(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
-    let r = centered(area, 60, 13);
-    let block = Block::bordered().title(" Pebble ").border_style(border(true));
+    let th = app.theme;
+    let s = &app.settings;
+    let boots = s.boots();
+    let recent: Vec<&String> = s.recent.iter().take(9).collect();
+    // the rows, from the top of the box: what they are is easiest to see in the order drawn
+    let open_y = 5u16;
+    let boot_y = open_y + 2;
+    let after_buttons = if boots { boot_y + 2 } else { open_y + 2 };
+    let recent_y = after_buttons;
+    let foot_y = recent_y + if recent.is_empty() { 0 } else { 1 + recent.len() as u16 + 1 };
+    let r = centered(area, 64, foot_y + 4);
+    let block = pane(&th, " Pebble ", true);
     let inner = block.inner(r);
     f.render_widget(block, r);
-    let s = &app.settings;
-    let lines = vec![
-        Line::from(""),
-        Line::from("A 64-bit RISC-V computer (RV64IMAC, Sv39)").centered(),
-        Line::from(""),
-        Line::from("No program is loaded.").centered(),
-        Line::from(""),
-        Line::from(""),
-        Line::from(""),
-        Line::styled(
-            format!("RAM {}   disk {}", s.ram, if s.disk.is_empty() { "none" } else { s.disk.as_str() }),
-            DIM,
-        )
-        .centered(),
-        Line::styled("F10 menus   Settings: File > Settings   F1 keys", DIM).centered(),
-    ];
-    f.render_widget(Paragraph::new(lines), inner);
-    let label = " Open a program... ";
-    let bw = label.chars().count() as u16 + 2;
-    let b = Rect::new(inner.x + inner.width.saturating_sub(bw) / 2, inner.y + 5, bw.min(inner.width), 1);
-    f.render_widget(Paragraph::new(format!("[{label}]")).style(BAR_LIT), b);
-    hits.push((b, Hit::OpenProgramButton));
-    let _ = area;
+    let row = |y: u16| Rect::new(inner.x, inner.y + y, inner.width, 1);
+    let ok = |y: u16| y < inner.height;
+    if ok(1) {
+        f.render_widget(Paragraph::new("A 64-bit RISC-V computer (RV64IMAC, Sv39)").centered(), row(1));
+    }
+    if ok(3) {
+        f.render_widget(Paragraph::new("No program is loaded.").centered(), row(3));
+    }
+    let centered_button = |f: &mut Frame, hits: &mut Hits, y: u16, label: &str, hit: Hit| {
+        if !ok(y) {
+            return;
+        }
+        let bw = label.chars().count() as u16 + 2;
+        let b = Rect::new(inner.x + inner.width.saturating_sub(bw) / 2, inner.y + y, bw.min(inner.width), 1);
+        f.render_widget(Paragraph::new(format!("[{label}]")).style(th.bar_lit), b);
+        hits.push((b, hit));
+    };
+    centered_button(f, hits, open_y, " Open a program... ", Hit::OpenProgramButton);
+    if boots {
+        let name = std::path::Path::new(s.kernel.trim()).file_name().map_or_else(|| s.kernel.clone(), |n| n.to_string_lossy().into_owned());
+        centered_button(f, hits, boot_y, &format!(" Boot {} (b) ", fit(&name, 30)), Hit::BootButton);
+    }
+    if !recent.is_empty() && ok(recent_y) {
+        f.render_widget(Paragraph::new(Line::styled(" Recent", th.dim)), row(recent_y));
+        for (i, path) in recent.iter().enumerate() {
+            let y = recent_y + 1 + i as u16;
+            if !ok(y) {
+                break;
+            }
+            let p = std::path::Path::new(path.as_str());
+            let name = p.file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+            let dir = p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            let room = (inner.width as usize).saturating_sub(5 + name.chars().count() + 2);
+            let line = Line::from(vec![
+                Span::styled(format!(" {} ", i + 1), th.accent),
+                Span::raw(format!(" {name}")),
+                Span::styled(format!("  {}", fit_end(&dir, room)), th.dim),
+            ]);
+            f.render_widget(Paragraph::new(line), row(y));
+            hits.push((row(y), Hit::Recent(i)));
+        }
+    }
+    if ok(foot_y) {
+        f.render_widget(
+            Paragraph::new(Line::styled(format!("RAM {}   disk {}", s.ram, if s.disk.is_empty() { "none" } else { s.disk.as_str() }), th.dim)).centered(),
+            row(foot_y),
+        );
+    }
+    if ok(foot_y + 1) {
+        f.render_widget(Paragraph::new(Line::styled("F10 menus   Settings: File > Settings   F1 keys", th.dim)).centered(), row(foot_y + 1));
+    }
 }
 
 // ------------------------------------------------------------------ panes
@@ -342,6 +398,7 @@ fn draw_welcome(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
 const WIDE: u16 = 84;
 
 fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
+    let th = app.theme;
     let wide = area.width >= WIDE;
     // zoomed: the focused pane alone. Narrow, the memory pane has no other place to be seen.
     if app.zoom || (!wide && app.focus == Focus::Memory) {
@@ -357,7 +414,7 @@ fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         return;
     }
     let (left, right) = if wide {
-        let [l, r] = Layout::horizontal([Constraint::Min(30), Constraint::Length(46)]).areas(area);
+        let [l, r] = Layout::horizontal([Constraint::Min(30), Constraint::Length((area.width / 3).clamp(46, 80))]).areas(area);
         (l, Some(r))
     } else {
         (area, None)
@@ -371,7 +428,7 @@ fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         // say what is not there, and how to see it
         let note = " registers and memory: Alt-Z or a wider window ";
         let nw = (note.chars().count() as u16).min(dis.width - 4);
-        f.render_widget(Paragraph::new(fit(note, nw as usize)).style(DIM), Rect::new(dis.right() - nw - 2, dis.bottom() - 1, nw, 1));
+        f.render_widget(Paragraph::new(fit(note, nw as usize)).style(th.dim), Rect::new(dis.right() - nw - 2, dis.bottom() - 1, nw, 1));
     }
     if let Some(right) = right {
         let regs_h = (area.height * 55 / 100).clamp(8, 20);
@@ -386,13 +443,14 @@ fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
 }
 
 fn draw_console(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
+    let th = app.theme;
     hits.push((area, Hit::Pane(Focus::Console)));
     let focused = app.focus == Focus::Console;
     let title = match app.console.title() {
         "" => " Console ".to_string(),
         t => format!(" Console: {} ", fit(t, area.width.saturating_sub(16) as usize)),
     };
-    let block = Block::bordered().title(title).border_style(border(focused));
+    let block = pane(&th, title, focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -406,7 +464,7 @@ fn draw_console(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         let t = format!(" scrolled back {} rows ", app.console_scroll);
         let tw = t.chars().count() as u16;
         if area.width > tw + 4 {
-            f.render_widget(Paragraph::new(t).style(Style::new().fg(Color::Yellow)), Rect::new(area.right() - tw - 1, area.y, tw, 1));
+            f.render_widget(Paragraph::new(t).style(th.warn), Rect::new(area.right() - tw - 1, area.y, tw, 1));
         }
     }
     let (rows, cursor) = app.console.view(h, app.console_scroll);
@@ -480,21 +538,27 @@ fn cell_style(a: console::Attr) -> Style {
 }
 
 fn draw_regs(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
+    let th = app.theme;
     hits.push((area, Hit::Regs));
     let Some(s) = &app.snap else { return };
-    let block = Block::bordered().title(" Registers ").border_style(border(false));
+    let block = pane(&th, " Registers ", false);
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.height == 0 {
         return;
     }
     let reg = |i: usize| {
-        let changed = s.regs[i] != app.prev_regs[i];
-        let style = if changed { Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::new() };
-        vec![Span::styled(format!("{:<4} ", crate::disasm::reg_name(i)), Style::new().fg(Color::Cyan)), Span::styled(format!("{:016x}", s.regs[i]), style)]
+        let style = if s.regs[i] != app.prev_regs[i] {
+            th.changed
+        } else if s.regs[i] == 0 {
+            th.zero
+        } else {
+            Style::new()
+        };
+        vec![Span::styled(format!("{:<4} ", crate::disasm::reg_name(i)), th.accent), Span::styled(format!("{:016x}", s.regs[i]), style)]
     };
     let mut lines = vec![
-        Line::from(vec![Span::styled("pc   ", Style::new().fg(Color::Cyan)), Span::raw(fit(&app.symbols.describe(s.pc), inner.width.saturating_sub(5) as usize))]),
+        Line::from(vec![Span::styled("pc   ", th.accent), Span::raw(fit(&app.symbols.describe(s.pc), inner.width.saturating_sub(5) as usize))]),
         Line::raw(format!("mode {}  steps {}", prv_name(s.prv), s.steps)),
     ];
     let avail = (inner.height as usize).saturating_sub(lines.len());
@@ -506,136 +570,271 @@ fn draw_regs(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         lines.push(Line::from(l));
     }
     f.render_widget(Paragraph::new(lines), inner);
+    // not all of them fit: say which way the rest is
+    if avail < 16 && area.width > 14 {
+        let (up, down) = (app.reg_scroll > 0, app.reg_scroll + avail < 16);
+        let note = format!(" {}{} more ", if up { '▲' } else { ' ' }, if down { '▼' } else { ' ' });
+        f.render_widget(Paragraph::new(note).style(th.dim), Rect::new(area.right() - 11, area.bottom() - 1, 9, 1));
+    }
+}
+
+/// Is `s` a register's name?
+fn is_reg(s: &str) -> bool {
+    s == "fp" || (0..32).any(|i| crate::disasm::reg_name(i) == s)
+}
+
+/// Instructions that take an address as their last operand.
+fn is_flow(mnemonic: &str) -> bool {
+    let m = mnemonic.strip_prefix("c.").unwrap_or(mnemonic);
+    matches!(m, "j" | "jal" | "call" | "tail" | "beq" | "bne" | "blt" | "bge" | "bltu" | "bgeu" | "bgt" | "ble" | "bgtu" | "bleu" | "beqz" | "bnez" | "bltz" | "bgez" | "blez" | "bgtz")
+}
+
+/// An instruction's text in colours: the mnemonic, registers, numbers, and the address a branch or jump goes to.
+fn dis_spans(text: &str, th: &Theme) -> Vec<Span<'static>> {
+    let (mn, rest) = text.split_once(' ').unwrap_or((text, ""));
+    let flow = is_flow(mn);
+    let mut spans = vec![Span::styled(mn.to_string(), th.mnemonic)];
+    if rest.is_empty() {
+        return spans;
+    }
+    spans.push(Span::raw(" "));
+    let mut word = String::new();
+    let mut plain = String::new();
+    let end_word = |word: &mut String, plain: &mut String, spans: &mut Vec<Span<'static>>| {
+        if word.is_empty() {
+            return;
+        }
+        let style = if is_reg(word) {
+            Some(th.reg)
+        } else if word.starts_with(|c: char| c.is_ascii_digit()) {
+            // a number: the address of a branch or jump is told from the offsets and constants
+            let n = word.strip_prefix("0x").map_or_else(|| word.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok());
+            Some(if flow && n.is_some_and(|n| n >= 0x1000) { th.target } else { th.imm })
+        } else {
+            None
+        };
+        match style {
+            Some(st) => {
+                if !plain.is_empty() {
+                    spans.push(Span::raw(std::mem::take(plain)));
+                }
+                spans.push(Span::styled(std::mem::take(word), st));
+            }
+            None => plain.push_str(&std::mem::take(word)),
+        }
+    };
+    for c in rest.chars() {
+        if c.is_alphanumeric() || c == '_' || c == '.' {
+            word.push(c);
+        } else {
+            end_word(&mut word, &mut plain, &mut spans);
+            plain.push(c);
+        }
+    }
+    end_word(&mut word, &mut plain, &mut spans);
+    if !plain.is_empty() {
+        spans.push(Span::raw(plain));
+    }
+    spans
 }
 
 fn draw_disasm(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
+    let th = app.theme;
     hits.push((area, Hit::Pane(Focus::Disasm)));
     let focused = app.focus == Focus::Disasm;
     let title = if app.dis_anchor.is_some() { " Disassembly (. follows pc) " } else { " Disassembly " };
-    let block = Block::bordered().title(title).border_style(border(focused));
+    let block = pane(&th, title, focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
     app.dis_rows = inner.height as usize;
     let Some(s) = &app.snap else { return };
     let wide = s.dis.iter().any(|r| r.addr > u32::MAX as u64);
     let aw = if wide { 16 } else { 8 };
-    let pc_color = if s.state == RunState::Faulted { Color::Red } else { Color::Green };
+    let pc_style = if s.state == RunState::Faulted { th.pc_fault } else { th.pc };
     let mut lines = Vec::new();
     for (i, r) in s.dis.iter().take(inner.height as usize).enumerate() {
         if r.label {
-            lines.push(Line::styled(format!("{:w$}{}", "", r.text, w = 2 + aw + 2), Style::new().fg(Color::Yellow)));
+            lines.push(Line::styled(format!("{:w$}{}", "", r.text, w = 2 + aw + 2), th.label));
             continue;
         }
         let at_pc = r.addr == s.pc;
         let bp = s.breakpoints.contains(&r.addr);
-        let gutter = format!("{}{}", if bp { '●' } else { ' ' }, if at_pc { '▶' } else { ' ' });
-        let style = if at_pc { Style::new().fg(pc_color).add_modifier(Modifier::BOLD) } else { Style::new() };
-        lines.push(Line::from(vec![
-            Span::styled(gutter, Style::new().fg(Color::Red)),
-            Span::styled(format!("{:0aw$x}  ", r.addr), if at_pc { style } else { Style::new().fg(Color::DarkGray) }),
-            Span::styled(format!("{}  {}", r.hex, r.text), style),
-        ]));
+        let mut spans = vec![Span::styled(if bp { "●" } else { " " }, th.bp), Span::styled(if at_pc { "▶" } else { " " }, if at_pc { pc_style } else { th.bp })];
+        if at_pc {
+            spans.push(Span::styled(format!("{:0aw$x}  {}  {}", r.addr, r.hex, r.text), pc_style));
+        } else {
+            spans.push(Span::styled(format!("{:0aw$x}  ", r.addr), th.dim));
+            spans.push(Span::styled(format!("{}  ", r.hex), th.zero));
+            spans.extend(dis_spans(&r.text, &th));
+        }
+        lines.push(Line::from(spans));
         hits.push((Rect::new(inner.x, inner.y + i as u16, (2 + aw as u16).min(inner.width), 1), Hit::DisGutter(r.addr)));
     }
     f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_memory(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
+    let th = app.theme;
     hits.push((area, Hit::Pane(Focus::Memory)));
     let focused = app.focus == Focus::Memory;
-    let block = Block::bordered().title(format!(" Memory @ {:#x} ", app.mem_addr)).border_style(border(focused));
+    let block = pane(&th, format!(" Memory @ {:#x} ", app.mem_addr), focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    app.mem_bpr = if inner.width as usize >= 12 + 4 * 16 { 16 } else { 8 };
+    // as many bytes to a row as fit: 12 columns of address and gaps, and 4 for each byte (hex and text)
+    app.mem_bpr = match inner.width as usize {
+        w if w >= 12 + 4 * 32 => 32,
+        w if w >= 12 + 4 * 16 => 16,
+        _ => 8,
+    };
     app.mem_rows = (inner.height as usize).max(1);
     let Some(s) = &app.snap else { return };
     let bpr = app.mem_bpr;
+    // the bytes the last step changed (only when the same bytes are on show)
+    let before = Some(&app.prev_mem).filter(|(a, m)| *a == s.mem_addr && m.len() == s.mem.len());
     // the snapshot may lag the requested address by a frame; draw what it actually holds
     let lines: Vec<Line> = s
         .mem
         .chunks(bpr)
         .take(inner.height as usize)
         .enumerate()
-        .map(|(i, chunk)| {
-            let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
-            let text: String = chunk.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
-            let width = bpr * 3 - 1;
-            Line::raw(format!("{:08x}  {:<width$}  {}", s.mem_addr as usize + i * bpr, hex.join(" "), text))
+        .map(|(row, chunk)| {
+            let mut spans = vec![Span::styled(format!("{:08x}  ", s.mem_addr as usize + row * bpr), th.dim)];
+            for (i, &b) in chunk.iter().enumerate() {
+                let changed = before.is_some_and(|(_, m)| m[row * bpr + i] != b);
+                let style = if changed { th.changed } else if b == 0 { th.zero } else { Style::new() };
+                spans.push(Span::styled(format!("{b:02x}"), style));
+                if i + 1 < bpr {
+                    spans.push(Span::raw(" "));
+                }
+            }
+            // a short last row keeps the text column where it is
+            spans.push(Span::raw(" ".repeat((bpr - chunk.len()) * 3 + 2)));
+            for &b in chunk {
+                let printable = (0x20..0x7f).contains(&b);
+                spans.push(Span::styled(if printable { (b as char).to_string() } else { ".".to_string() }, if printable { Style::new() } else { th.zero }));
+            }
+            Line::from(spans)
         })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_csrs(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
+    let th = app.theme;
     hits.push((area, Hit::LowerPane));
-    let block = Block::bordered().title(" CSRs ").border_style(border(false));
+    let block = pane(&th, " CSRs ", app.focus == Focus::Memory);
     let inner = block.inner(area);
     f.render_widget(block, area);
     let Some(s) = &app.snap else { return };
-    let mut lines: Vec<Line> = s.csrs.iter().map(|(n, v)| Line::raw(format!("{n:<9} {v:016x}"))).collect();
+    let mut lines: Vec<Line> = s.csrs.iter().map(|(n, v)| Line::from(vec![Span::styled(format!("{n:<9} "), th.accent), Span::raw(format!("{v:016x}"))])).collect();
     if !s.trap.is_empty() {
         lines.push(Line::raw(""));
-        lines.push(Line::styled(format!("last trap: {}", s.trap), Style::new().fg(Color::Yellow)));
+        lines.push(Line::styled(format!("last trap: {}", s.trap), th.warn));
     }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+/// The frame's pixel at output position (`ox`, `oy`) when the frame is shown `f` times smaller (or, below 1,
+/// larger): the average of the block of source pixels it stands for, sampled on a grid of at most 4 by 4.
+fn sample(fb: &Fb, ox: usize, oy: usize, f: f64) -> (u8, u8, u8) {
+    if f <= 1.0 {
+        return fb.rgb((ox as f64 * f) as usize, (oy as f64 * f) as usize);
+    }
+    let range = |o: usize, limit: usize| {
+        let a = ((o as f64 * f) as usize).min(limit.saturating_sub(1));
+        let b = (((o + 1) as f64 * f).ceil() as usize).clamp(a + 1, limit.max(1));
+        (a, b, (b - a).div_ceil(4))
+    };
+    let (x0, x1, sx) = range(ox, fb.width);
+    let (y0, y1, sy) = range(oy, fb.height);
+    let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let (pr, pg, pb) = fb.rgb(x, y);
+            (r, g, b, n) = (r + pr as u32, g + pg as u32, b + pb as u32, n + 1);
+            x += sx;
+        }
+        y += sy;
+    }
+    let n = n.max(1);
+    ((r / n) as u8, (g / n) as u8, (b / n) as u8)
+}
+
 /// Draw the framebuffer with half-block characters: each cell is two pixels, the upper one as
 /// the foreground of a `▀` and the lower one as its background. A frame bigger than the pane is
-/// shown at a whole-number reduction (nearest pixel), smaller ones at 1:1.
+/// shown smaller, each cell the average of the pixels it stands for; a much smaller one is
+/// enlarged by a whole number of times; the rest is shown 1:1.
 fn draw_screen(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits, hit: Hit) {
+    let th = app.theme;
     hits.push((area, hit));
     let fb: Option<&std::sync::Arc<Fb>> = app.snap.as_ref().and_then(|s| s.fb.as_ref());
-    let title = match fb {
-        Some(fb) => format!(" Display {}x{} ", fb.width, fb.height),
-        None => " Display ".to_string(),
+    let focused = hit == Hit::LowerPane && app.focus == Focus::Memory;
+    let Some(fb) = fb else {
+        let block = pane(&th, " Display ", focused);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.width > 0 && inner.height > 0 {
+            f.render_widget(Paragraph::new("the program has not turned the display on").style(th.dim).wrap(Wrap { trim: true }), inner);
+        }
+        return;
     };
-    let block = Block::bordered().title(title).border_style(border(false));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.width == 0 || inner.height == 0 {
+    let block_for = |factor: f64| {
+        let note = if factor > 1.05 { format!(" (1/{factor:.1})") } else if factor < 0.95 { format!(" (x{:.0})", 1.0 / factor) } else { String::new() };
+        pane(&th, format!(" Display {}x{}{note} ", fb.width, fb.height), focused)
+    };
+    let inner0 = Block::bordered().inner(area);
+    if inner0.width == 0 || inner0.height == 0 || fb.width == 0 || fb.height == 0 {
+        let block = block_for(1.0);
+        f.render_widget(block, area);
         return;
     }
-    let Some(fb) = fb else {
-        let msg = "the program has not turned the display on";
-        f.render_widget(Paragraph::new(msg).style(DIM).wrap(Wrap { trim: true }), inner);
-        return;
+    let (cols, rows) = (inner0.width as usize, inner0.height as usize * 2);
+    let up = (cols / fb.width).min(rows / fb.height);
+    let factor = if up >= 2 {
+        1.0 / up as f64
+    } else if fb.width <= cols && fb.height <= rows {
+        1.0
+    } else {
+        (fb.width as f64 / cols as f64).max(fb.height as f64 / rows as f64)
     };
-    let (cols, rows) = (inner.width as usize, inner.height as usize * 2);
-    let scale = fb.width.div_ceil(cols).max(fb.height.div_ceil(rows)).max(1);
-    let (w, h) = (fb.width.div_ceil(scale), fb.height.div_ceil(scale));
+    let block = block_for(factor);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let (w, h) = (((fb.width as f64 / factor) as usize).clamp(1, cols), ((fb.height as f64 / factor) as usize).clamp(1, rows));
     let cells_h = h.div_ceil(2);
-    let (x0, y0) = ((cols - w.min(cols)) / 2, (inner.height as usize - cells_h.min(inner.height as usize)) / 2);
+    let (x0, y0) = ((cols - w) / 2, (inner.height as usize - cells_h.min(inner.height as usize)) / 2);
     let lines: Vec<Line> = (0..cells_h)
         .map(|cy| {
             let spans: Vec<Span> = (0..w)
                 .map(|cx| {
-                    let (tr, tg, tb) = fb.rgb(cx * scale, 2 * cy * scale);
-                    let (br, bg, bb) = if 2 * cy + 1 < h { fb.rgb(cx * scale, (2 * cy + 1) * scale) } else { (0, 0, 0) };
+                    let (tr, tg, tb) = sample(fb, cx, 2 * cy, factor);
+                    let (br, bg, bb) = if 2 * cy + 1 < h { sample(fb, cx, 2 * cy + 1, factor) } else { (0, 0, 0) };
                     Span::styled("▀", Style::new().fg(Color::Rgb(tr, tg, tb)).bg(Color::Rgb(br, bg, bb)))
                 })
                 .collect();
             Line::from(spans)
         })
         .collect();
-    let area = Rect::new(inner.x + x0 as u16, inner.y + y0 as u16, w.min(cols) as u16, cells_h.min(inner.height as usize) as u16);
-    f.render_widget(Paragraph::new(lines), area);
+    let at = Rect::new(inner.x + x0 as u16, inner.y + y0 as u16, w as u16, cells_h.min(inner.height as usize) as u16);
+    f.render_widget(Paragraph::new(lines), at);
 }
 
 // ------------------------------------------------------------------ dialogs
 
 /// A button; returns nothing, records its hit.
-fn button(f: &mut Frame, hits: &mut Hits, r: Rect, label: &str, hit: Hit, primary: bool) {
-    let style = if primary { BAR_LIT } else { BAR };
+fn button(f: &mut Frame, th: &Theme, hits: &mut Hits, r: Rect, label: &str, hit: Hit, primary: bool) {
+    let style = if primary { th.bar_lit } else { th.bar };
     f.render_widget(Paragraph::new(format!("[ {label} ]")).style(style), r);
     hits.push((r, hit));
 }
 
-fn begin_dialog(f: &mut Frame, area: Rect, hits: &mut Hits, r: Rect, title: &str) -> Rect {
+fn begin_dialog(f: &mut Frame, th: &Theme, area: Rect, hits: &mut Hits, r: Rect, title: &str) -> Rect {
     hits.push((area, Hit::Backdrop));
     hits.push((r, Hit::Dialog));
     f.render_widget(Clear, r);
-    let block = Block::bordered().title(format!(" {title} ")).border_style(Style::new().fg(Color::Cyan));
+    let block = Block::bordered().title(format!(" {title} ")).border_style(th.dialog);
     let inner = block.inner(r);
     f.render_widget(block, r);
     inner
@@ -652,17 +851,17 @@ fn input_line(label: &str, text: &str, cursor: usize, width: usize) -> Line<'sta
     Line::from(vec![Span::raw(label.to_string()), Span::raw(before), Span::styled(at, REV), Span::raw(after)])
 }
 
-fn draw_picker(f: &mut Frame, area: Rect, p: &mut Picker, hits: &mut Hits) {
+fn draw_picker(f: &mut Frame, th: &Theme, area: Rect, p: &mut Picker, hits: &mut Hits) {
     let w = area.width.saturating_sub(4).clamp(30, 78);
     let h = area.height.saturating_sub(2).clamp(10, 28);
     let r = centered(area, w, h);
-    let inner = begin_dialog(f, area, hits, r, &p.title);
+    let inner = begin_dialog(f, th, area, hits, r, &p.title);
     if inner.height < 6 {
         return;
     }
     let iw = inner.width as usize;
     f.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled("Folder ", DIM), Span::raw(fit_end(&p.dir.to_string_lossy(), iw.saturating_sub(7)))])),
+        Paragraph::new(Line::from(vec![Span::styled("Folder ", th.dim), Span::raw(fit_end(&p.dir.to_string_lossy(), iw.saturating_sub(7)))])),
         rect_in(inner, 0, 0, inner.width),
     );
     let list_h = inner.height - 4;
@@ -677,17 +876,17 @@ fn draw_picker(f: &mut Frame, area: Rect, p: &mut Picker, hits: &mut Hits) {
         let shown = if e.dir { format!("{}/", e.name) } else { e.name.clone() };
         let size = if e.dir { String::new() } else { crate::util::format_bytes(e.size) };
         let text = format!("{:<name_w$} {:>9}", fit(&shown, name_w), size);
-        let base = if e.dir { Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD) } else { Style::new() };
+        let base = if e.dir { th.accent.add_modifier(Modifier::BOLD) } else { Style::new() };
         let style = if n == p.sel { base.add_modifier(Modifier::REVERSED) } else { base };
         f.render_widget(Paragraph::new(text).style(style), row);
         hits.push((row, Hit::PickRow(n)));
     }
     if p.entries.is_empty() {
-        f.render_widget(Paragraph::new("(empty)").style(DIM), list);
+        f.render_widget(Paragraph::new("(empty)").style(th.dim), list);
     }
     let y = inner.y + 1 + list_h;
     if !p.error.is_empty() {
-        f.render_widget(Paragraph::new(fit(&p.error, iw)).style(ERR), Rect::new(inner.x, y, inner.width, 1));
+        f.render_widget(Paragraph::new(fit(&p.error, iw)).style(th.err), Rect::new(inner.x, y, inner.width, 1));
     }
     f.render_widget(Paragraph::new(input_line("Name: ", &p.name, p.cursor, iw)), Rect::new(inner.x, y + 1, inner.width, 1));
     // buttons
@@ -697,37 +896,70 @@ fn draw_picker(f: &mut Frame, area: Rect, p: &mut Picker, hits: &mut Hits) {
     hits.push((hid, Hit::PickHidden));
     let ok = if p.purpose.allows_new() { "Choose" } else { "Open" };
     let right = inner.right();
-    button(f, hits, Rect::new(right.saturating_sub(10), by, 10, 1), "Cancel", Hit::PickCancel, false);
-    button(f, hits, Rect::new(right.saturating_sub(10 + 1 + ok.len() as u16 + 4), by, ok.len() as u16 + 4, 1), ok, Hit::PickOk, true);
-    button(f, hits, Rect::new(right.saturating_sub(10 + 1 + ok.len() as u16 + 4 + 1 + 6), by, 6, 1), "Up", Hit::PickUp, false);
+    button(f, th, hits, Rect::new(right.saturating_sub(10), by, 10, 1), "Cancel", Hit::PickCancel, false);
+    button(f, th, hits, Rect::new(right.saturating_sub(10 + 1 + ok.len() as u16 + 4), by, ok.len() as u16 + 4, 1), ok, Hit::PickOk, true);
+    button(f, th, hits, Rect::new(right.saturating_sub(10 + 1 + ok.len() as u16 + 4 + 1 + 6), by, 6, 1), "Up", Hit::PickUp, false);
 }
 
-fn draw_settings(f: &mut Frame, area: Rect, d: &SettingsDlg, hits: &mut Hits) {
+/// A line of the settings dialog: a heading, or a field (its place in `FIELDS`).
+enum SetRow {
+    Head(&'static str),
+    Field(usize),
+}
+
+fn draw_settings(f: &mut Frame, th: &Theme, area: Rect, d: &SettingsDlg, hits: &mut Hits) {
+    let rows: Vec<SetRow> = FIELDS
+        .iter()
+        .enumerate()
+        .flat_map(|(i, fld)| {
+            let head = (i == 0 || FIELDS[i - 1].group() != fld.group()).then(|| SetRow::Head(fld.group()));
+            head.into_iter().chain(std::iter::once(SetRow::Field(i)))
+        })
+        .collect();
     let w = area.width.saturating_sub(4).clamp(40, 74);
-    let h = (FIELDS.len() as u16 + 8).min(area.height);
+    let h = (rows.len() as u16 + 8).min(area.height);
     let r = centered(area, w, h);
-    let inner = begin_dialog(f, area, hits, r, "Settings");
+    let inner = begin_dialog(f, th, area, hits, r, "Settings");
     let iw = inner.width as usize;
     let label_w = 24usize;
-    // more fields than rows: scroll so that the selected one is always shown
+    // more lines than rows: scroll so that the selected field is always shown, with its heading if it is the first of its group
     let visible = inner.height.saturating_sub(5) as usize;
-    let first = (d.sel + 1).saturating_sub(visible.max(1));
-    for (i, fld) in FIELDS.iter().enumerate().skip(first).take(visible) {
-        let y = inner.y + (i - first) as u16;
+    let sel_row = rows.iter().position(|r| matches!(r, SetRow::Field(i) if *i == d.sel)).unwrap_or(0);
+    let mut first = (sel_row + 1).saturating_sub(visible.max(1));
+    if first > 0 && first == sel_row && matches!(rows[first - 1], SetRow::Head(_)) {
+        first -= 1;
+    }
+    for (n, row_def) in rows.iter().enumerate().skip(first).take(visible) {
+        let y = inner.y + (n - first) as u16;
         let row = Rect::new(inner.x, y, inner.width, 1);
+        let i = match row_def {
+            SetRow::Head(name) => {
+                let text = format!("── {name} ");
+                let fill = iw.saturating_sub(text.chars().count());
+                f.render_widget(Paragraph::new(format!("{text}{}", "─".repeat(fill))).style(th.dim), row);
+                continue;
+            }
+            SetRow::Field(i) => *i,
+        };
+        let fld = FIELDS[i];
         let on = fld.enabled(&d.s);
         let sel = d.sel == i;
         let browse_w = if fld.kind() == Kind::Path { 10 } else { 0 };
         let val_w = iw.saturating_sub(label_w + 1 + browse_w);
-        let raw = d.value(*fld);
+        let raw = d.value(fld);
         let editing = sel && matches!(fld.kind(), Kind::Text | Kind::Path);
         let vstyle = match (on, sel) {
-            (false, _) => DIM,
-            (true, true) => BAR_LIT,
+            (false, _) => th.dim,
+            (true, true) => th.bar_lit,
             (true, false) => Style::new().add_modifier(Modifier::UNDERLINED),
         };
-        let lstyle = if on { Style::new() } else { DIM };
-        let mut spans = vec![Span::styled(format!("{:<label_w$} ", fld.label()), lstyle)];
+        let lstyle = match (on, sel) {
+            (false, _) => th.dim,
+            (true, true) => Style::new().add_modifier(Modifier::BOLD),
+            (true, false) => Style::new(),
+        };
+        // a mark after the name says that changing it restarts the machine
+        let mut spans = vec![Span::styled(format!("{:<22}", fld.label()), lstyle), Span::styled(if fld.restarts() { "↻ " } else { "  " }, th.dim)];
         if editing {
             // the text with the cursor in it, as much of it as the field is wide
             let (v, col) = input::view(&raw, d.cursor, val_w.max(1));
@@ -741,50 +973,56 @@ fn draw_settings(f: &mut Frame, area: Rect, d: &SettingsDlg, hits: &mut Hits) {
             spans.push(Span::styled(format!("{after}{pad}"), vstyle));
         } else {
             let shown = match fld.kind() {
-                Kind::Bool => format!("[{}] {}", if raw == "yes" { 'x' } else { ' ' }, raw),
+                Kind::Bool => format!("[{}]", if raw == "yes" { 'x' } else { ' ' }),
                 Kind::Choice => format!("< {raw} >"),
                 _ => fit_end(&raw, val_w.saturating_sub(1)),
             };
             spans.push(Span::styled(fit(&format!("{shown:<val_w$}"), val_w), vstyle));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), row);
-        hits.push((row, Hit::SetField(i)));
+        if on {
+            hits.push((row, Hit::SetField(i)));
+        }
         if browse_w > 0 {
             let b = Rect::new(inner.right() - browse_w as u16 + 1, y, browse_w as u16 - 1, 1);
-            f.render_widget(Paragraph::new("[Browse]").style(BAR), b);
-            hits.push((b, Hit::SetBrowse(i)));
+            f.render_widget(Paragraph::new("[Browse]").style(if on { th.bar } else { th.dim }), b);
+            if on {
+                hits.push((b, Hit::SetBrowse(i)));
+            }
         }
     }
     let by = inner.bottom().saturating_sub(1);
     let hy = inner.bottom().saturating_sub(4);
-    f.render_widget(Paragraph::new(d.field().help()).style(DIM).wrap(Wrap { trim: true }), Rect::new(inner.x, hy, inner.width, 2));
+    f.render_widget(Paragraph::new(d.field().help()).style(th.dim).wrap(Wrap { trim: true }), Rect::new(inner.x, hy, inner.width, 2));
     if !d.error.is_empty() {
-        f.render_widget(Paragraph::new(fit(&d.error, iw)).style(ERR), Rect::new(inner.x, hy + 2, inner.width, 1));
+        f.render_widget(Paragraph::new(fit(&d.error, iw)).style(th.err), Rect::new(inner.x, hy + 2, inner.width, 1));
+    } else if iw > 40 {
+        f.render_widget(Paragraph::new("↻ restarts the machine").style(th.dim), Rect::new(inner.x, by, 24, 1));
     }
-    button(f, hits, Rect::new(inner.right().saturating_sub(10), by, 10, 1), "Cancel", Hit::SetCancel, false);
-    button(f, hits, Rect::new(inner.right().saturating_sub(10 + 1 + 6), by, 6, 1), "OK", Hit::SetOk, true);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(10), by, 10, 1), "Cancel", Hit::SetCancel, false);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(10 + 1 + 6), by, 6, 1), "OK", Hit::SetOk, true);
 }
 
-fn draw_prompt(f: &mut Frame, area: Rect, p: &Prompt, hits: &mut Hits) {
+fn draw_prompt(f: &mut Frame, th: &Theme, area: Rect, p: &Prompt, hits: &mut Hits) {
     let w = area.width.saturating_sub(4).clamp(30, 64);
     let r = centered(area, w, 9);
-    let inner = begin_dialog(f, area, hits, r, &p.title);
+    let inner = begin_dialog(f, th, area, hits, r, &p.title);
     f.render_widget(Paragraph::new(p.label.clone()).wrap(Wrap { trim: true }), Rect::new(inner.x, inner.y, inner.width, 3));
     f.render_widget(Paragraph::new(input_line("> ", &p.text, p.cursor, inner.width as usize)), Rect::new(inner.x, inner.y + 3, inner.width, 1));
     if !p.error.is_empty() {
-        f.render_widget(Paragraph::new(fit(&p.error, inner.width as usize)).style(ERR), Rect::new(inner.x, inner.y + 4, inner.width, 1));
+        f.render_widget(Paragraph::new(fit(&p.error, inner.width as usize)).style(th.err), Rect::new(inner.x, inner.y + 4, inner.width, 1));
     }
     let by = inner.bottom().saturating_sub(1);
-    button(f, hits, Rect::new(inner.right().saturating_sub(10), by, 10, 1), "Cancel", Hit::PromptCancel, false);
-    button(f, hits, Rect::new(inner.right().saturating_sub(10 + 1 + 6), by, 6, 1), "OK", Hit::PromptOk, true);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(10), by, 10, 1), "Cancel", Hit::PromptCancel, false);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(10 + 1 + 6), by, 6, 1), "OK", Hit::PromptOk, true);
 }
 
-fn draw_message(f: &mut Frame, area: Rect, m: &mut Message, hits: &mut Hits) {
+fn draw_message(f: &mut Frame, th: &Theme, area: Rect, m: &mut Message, hits: &mut Hits) {
     let widest = m.lines.iter().map(|l| l.chars().count()).max().unwrap_or(10) as u16 + 4;
     // as tall as its text, but a long one leaves a margin and scrolls
     let h = (m.lines.len() as u16 + 4).min(area.height.saturating_sub(2).max(6)).min(area.height);
     let r = centered(area, widest.max(30).min(area.width.saturating_sub(2).max(1)), h);
-    let inner = begin_dialog(f, area, hits, r, &m.title);
+    let inner = begin_dialog(f, th, area, hits, r, &m.title);
     m.rows = inner.height.saturating_sub(1) as usize;
     m.scroll_by(0);
     let lines: Vec<Line> = m.lines.iter().skip(m.scroll).take(m.rows).map(|l| Line::raw(l.clone())).collect();
@@ -793,19 +1031,77 @@ fn draw_message(f: &mut Frame, area: Rect, m: &mut Message, hits: &mut Hits) {
     if m.lines.len() > m.rows && inner.width > 24 {
         let end = (m.scroll + m.rows).min(m.lines.len());
         let more = format!("{}{} lines {}-{} of {}", if m.scroll > 0 { '↑' } else { ' ' }, if end < m.lines.len() { '↓' } else { ' ' }, m.scroll + 1, end, m.lines.len());
-        f.render_widget(Paragraph::new(more).style(DIM), Rect::new(inner.x, by, inner.width.saturating_sub(8), 1));
+        f.render_widget(Paragraph::new(more).style(th.dim), Rect::new(inner.x, by, inner.width.saturating_sub(8), 1));
     }
-    button(f, hits, Rect::new(inner.right().saturating_sub(6), by, 6, 1), "OK", Hit::MsgOk, true);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(6), by, 6, 1), "OK", Hit::MsgOk, true);
 }
 
-fn draw_confirm(f: &mut Frame, area: Rect, c: &Confirm, hits: &mut Hits) {
+fn draw_confirm(f: &mut Frame, th: &Theme, area: Rect, c: &Confirm, hits: &mut Hits) {
     let widest = c.lines.iter().map(|l| l.chars().count()).max().unwrap_or(10) as u16 + 4;
     let r = centered(area, widest.max(34).min(area.width.saturating_sub(2).max(1)), (c.lines.len() as u16 + 4).min(area.height));
-    let inner = begin_dialog(f, area, hits, r, &c.title);
+    let inner = begin_dialog(f, th, area, hits, r, &c.title);
     let lines: Vec<Line> = c.lines.iter().map(|l| Line::raw(l.clone())).collect();
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)));
     let by = inner.bottom().saturating_sub(1);
     let yes_w = c.yes.chars().count() as u16 + 4;
-    button(f, hits, Rect::new(inner.right().saturating_sub(10), by, 10, 1), "Cancel", Hit::ConfirmNo, false);
-    button(f, hits, Rect::new(inner.right().saturating_sub(10 + 1 + yes_w), by, yes_w, 1), c.yes, Hit::ConfirmYes, true);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(10), by, 10, 1), "Cancel", Hit::ConfirmNo, false);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(10 + 1 + yes_w), by, yes_w, 1), c.yes, Hit::ConfirmYes, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fb(width: usize, height: usize, f: impl Fn(usize, usize) -> (u8, u8, u8)) -> Fb {
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let (r, g, b) = f(x, y);
+                pixels.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        Fb { width, height, pixels }
+    }
+
+    #[test]
+    fn a_reduced_pixel_is_the_average_of_the_block_it_stands_for() {
+        // a black and white checkerboard shown at half size is grey, not black or white
+        let board = fb(8, 8, |x, y| if (x + y) % 2 == 0 { (255, 255, 255) } else { (0, 0, 0) });
+        let (r, g, b) = sample(&board, 1, 1, 2.0);
+        assert!((120..=135).contains(&r) && r == g && g == b, "{r} {g} {b}");
+        // a flat colour stays that colour at any reduction, even a fractional one
+        let flat = fb(10, 7, |_, _| (10, 20, 30));
+        for f in [1.0, 1.5, 2.0, 3.3, 7.0] {
+            assert_eq!(sample(&flat, 0, 0, f), (10, 20, 30), "{f}");
+            assert_eq!(sample(&flat, 1, 0, f), (10, 20, 30), "{f}");
+        }
+        // enlarged (below 1), a pixel is the source pixel it falls in
+        let two = fb(2, 1, |x, _| if x == 0 { (200, 0, 0) } else { (0, 200, 0) });
+        assert_eq!(sample(&two, 0, 0, 0.5), (200, 0, 0));
+        assert_eq!(sample(&two, 1, 0, 0.5), (200, 0, 0));
+        assert_eq!(sample(&two, 2, 0, 0.5), (0, 200, 0));
+        // the last output pixel of a reduction stays inside the frame
+        let _ = sample(&board, 100, 100, 3.0);
+    }
+
+    #[test]
+    fn instruction_text_is_split_into_what_it_is() {
+        let th = Theme::dark();
+        let parts = |t: &str| dis_spans(t, &th).into_iter().map(|s| (s.content.to_string(), s.style)).collect::<Vec<_>>();
+        let p = parts("beq t1, zero, 0x80000010");
+        assert_eq!(p[0], ("beq".to_string(), th.mnemonic));
+        assert!(p.contains(&("t1".to_string(), th.reg)) && p.contains(&("zero".to_string(), th.reg)));
+        assert!(p.contains(&("0x80000010".to_string(), th.target)));
+        let p = parts("addi sp, sp, -16");
+        assert!(p.contains(&("16".to_string(), th.imm)));
+        let p = parts("sd ra, 8(sp)");
+        assert!(p.contains(&("8".to_string(), th.imm)) && p.contains(&("sp".to_string(), th.reg)));
+        assert_eq!(parts("ret").len(), 1);
+        let whole: String = dis_spans(".short 0x0000", &th).iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(whole, ".short 0x0000", "nothing is lost in the split");
+        for t in ["jal ra, 0x80000100 <main+8>", "c.addi4spn a0, sp, 16", "lw a5, 0(a4)", ""] {
+            let whole: String = dis_spans(t, &th).iter().map(|s| s.content.to_string()).collect();
+            assert_eq!(whole, t);
+        }
+    }
 }

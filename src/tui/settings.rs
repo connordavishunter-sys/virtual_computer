@@ -43,7 +43,14 @@ pub struct Settings {
     pub snapshot: String,
     /// The folder the file picker opened last.
     pub last_dir: String,
+    /// The colours: one of `theme::THEMES`.
+    pub theme: String,
+    /// The programs opened last, newest first (the welcome screen lists them).
+    pub recent: Vec<String>,
 }
+
+/// How many recent programs are kept.
+pub const RECENT_MAX: usize = 5;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -64,6 +71,8 @@ impl Default for Settings {
             autorun: false,
             snapshot: "pebble.snap".into(),
             last_dir: String::new(),
+            theme: "auto".into(),
+            recent: Vec::new(),
         }
     }
 }
@@ -232,6 +241,8 @@ impl Settings {
                 "autorun" => s.autorun = b,
                 "snapshot" => s.snapshot = v,
                 "last_dir" => s.last_dir = v,
+                "theme" => s.theme = v,
+                "recent" if !v.is_empty() && s.recent.len() < RECENT_MAX => s.recent.push(v),
                 _ => {}
             }
         }
@@ -239,10 +250,21 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
-        format!(
-            "# Pebble's settings (written by the terminal interface)\nopensbi={}\nkernel={}\ninitrd={}\nboot_args={}\nfirmware={}\nram={}\nsteps_timer={}\nsteps_per_tick={}\ndisk={}\ndisk_size={}\naudio_play={}\nvolume={}\nwav={}\nautorun={}\nsnapshot={}\nlast_dir={}\n",
-            self.opensbi, self.kernel, self.initrd, self.boot_args, self.firmware, self.ram, self.steps_timer, self.steps_per_tick, self.disk, self.disk_size, self.audio_play, self.volume, self.wav, self.autorun, self.snapshot, self.last_dir
-        )
+        let mut t = format!(
+            "# Pebble's settings (written by the terminal interface)\nopensbi={}\nkernel={}\ninitrd={}\nboot_args={}\nfirmware={}\nram={}\nsteps_timer={}\nsteps_per_tick={}\ndisk={}\ndisk_size={}\naudio_play={}\nvolume={}\nwav={}\nautorun={}\nsnapshot={}\nlast_dir={}\ntheme={}\n",
+            self.opensbi, self.kernel, self.initrd, self.boot_args, self.firmware, self.ram, self.steps_timer, self.steps_per_tick, self.disk, self.disk_size, self.audio_play, self.volume, self.wav, self.autorun, self.snapshot, self.last_dir, self.theme
+        );
+        for r in &self.recent {
+            t.push_str(&format!("recent={r}\n"));
+        }
+        t
+    }
+
+    /// Note that `path` was opened: it goes first in the recent list.
+    pub fn remember(&mut self, path: &str) {
+        self.recent.retain(|r| r != path);
+        self.recent.insert(0, path.to_string());
+        self.recent.truncate(RECENT_MAX);
     }
 
     /// Write the settings file; a failure is returned as text but is never fatal.
@@ -279,9 +301,10 @@ pub enum Field {
     Wav,
     Autorun,
     Snapshot,
+    Theme,
 }
 
-pub const FIELDS: [Field; 15] = [
+pub const FIELDS: [Field; 16] = [
     Field::OpenSbi,
     Field::Kernel,
     Field::Initrd,
@@ -290,13 +313,14 @@ pub const FIELDS: [Field; 15] = [
     Field::Ram,
     Field::Timer,
     Field::Steps,
+    Field::Autorun,
     Field::Disk,
     Field::DiskSize,
+    Field::Snapshot,
     Field::Audio,
     Field::Volume,
     Field::Wav,
-    Field::Autorun,
-    Field::Snapshot,
+    Field::Theme,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -327,7 +351,24 @@ impl Field {
             Field::Wav => "Also write sound to",
             Field::Autorun => "Run at once",
             Field::Snapshot => "Snapshot file",
+            Field::Theme => "Colours",
         }
+    }
+
+    /// The heading the field is listed under.
+    pub fn group(self) -> &'static str {
+        match self {
+            Field::OpenSbi | Field::Kernel | Field::Initrd | Field::BootArgs | Field::Firmware => "Boot a kernel",
+            Field::Ram | Field::Timer | Field::Steps | Field::Autorun => "Machine",
+            Field::Disk | Field::DiskSize | Field::Snapshot => "Storage",
+            Field::Audio | Field::Volume | Field::Wav => "Sound",
+            Field::Theme => "Interface",
+        }
+    }
+
+    /// Does changing it restart the machine?
+    pub fn restarts(self) -> bool {
+        matches!(self, Field::Ram | Field::Timer | Field::Steps | Field::Audio | Field::Wav)
     }
 
     pub fn kind(self) -> Kind {
@@ -335,7 +376,7 @@ impl Field {
             Field::Ram | Field::Steps | Field::DiskSize | Field::Volume | Field::BootArgs => Kind::Text,
             Field::Disk | Field::Wav | Field::Snapshot | Field::Kernel | Field::Initrd | Field::Firmware => Kind::Path,
             Field::Audio | Field::Autorun | Field::OpenSbi => Kind::Bool,
-            Field::Timer => Kind::Choice,
+            Field::Timer | Field::Theme => Kind::Choice,
         }
     }
 
@@ -356,6 +397,7 @@ impl Field {
             Field::Wav => "Write the sound device's output to a 16-bit mono WAV file. Restarts the machine.",
             Field::Autorun => "Start running as soon as a program is loaded, instead of paused at its first instruction.",
             Field::Snapshot => "The file the Save and Load snapshot commands offer first.",
+            Field::Theme => "auto, dark, light, contrast (bold, for hard-to-read screens) or mono (no colour at all). auto is mono when NO_COLOR is set.",
         }
     }
 
@@ -421,12 +463,19 @@ impl SettingsDlg {
             Field::Audio => if self.s.audio_play { "yes" } else { "no" }.into(),
             Field::Autorun => if self.s.autorun { "yes" } else { "no" }.into(),
             Field::Timer => if self.s.steps_timer { "instruction count" } else { "host clock" }.into(),
+            Field::Theme => self.s.theme.clone(),
         }
     }
 
     /// Flip a yes/no field or switch a choice.
     pub fn toggle(&mut self, f: Field) {
+        self.toggle_dir(f, true);
+    }
+
+    /// Like `toggle`; a choice of several (the colours) goes back with `forward` false.
+    pub fn toggle_dir(&mut self, f: Field, forward: bool) {
         match f {
+            Field::Theme => self.s.theme = super::theme::Theme::cycle(&self.s.theme, forward).to_string(),
             Field::OpenSbi => {
                 self.s.opensbi = !self.s.opensbi;
                 // a kernel does not fit in the default 16M: make room, where the user can see it
@@ -452,9 +501,18 @@ impl SettingsDlg {
         self.cursor = self.value(self.field()).chars().count();
     }
 
+    /// Move to the next (or previous) field in use; the ones that cannot be used now are passed over.
     pub fn move_sel(&mut self, delta: i32) {
         let n = FIELDS.len() as i32;
-        self.select((self.sel as i32 + delta).rem_euclid(n) as usize);
+        let step = if delta < 0 { -1 } else { 1 };
+        let mut i = self.sel as i32;
+        for _ in 0..n {
+            i = (i + step).rem_euclid(n);
+            if FIELDS[i as usize].enabled(&self.s) {
+                break;
+            }
+        }
+        self.select(i as usize);
     }
 
     /// An editing key for the selected text field (false if it is not one, or the field is no text).

@@ -484,10 +484,9 @@ fn the_settings_dialog_checks_values_applies_them_and_remembers_them() {
     }
     // a bad value is reported and the dialog stays open (the dialog opens on its first field, which
     // is the OpenSBI switch: move down to the RAM size)
-    let ram = pebble::tui::settings::FIELDS.iter().position(|f| *f == pebble::tui::settings::Field::Ram).unwrap();
-    for _ in 0..ram {
-        press(&mut app, KeyCode::Tab);
-    }
+    // (Tab goes past the kernel fields, which are not in use while OpenSBI is off)
+    press(&mut app, KeyCode::Tab);
+    assert!(matches!(&app.modal, Modal::Settings(d) if d.field() == pebble::tui::settings::Field::Ram));
     for _ in 0..3 {
         press(&mut app, KeyCode::Backspace);
     }
@@ -662,7 +661,7 @@ fn the_console_wraps_scrolls_and_handles_carriage_control() {
 
 #[test]
 fn settings_round_trip_through_their_file_and_say_what_needs_a_restart() {
-    let s = Settings { ram: "64M".into(), steps_timer: true, steps_per_tick: "10".into(), disk: "/x/d.img".into(), audio_play: true, volume: "35".into(), wav: "/x/o.wav".into(), autorun: true, snapshot: "s.snap".into(), last_dir: "/x".into(), disk_size: "2M".into(), opensbi: true, kernel: "/k/Image".into(), initrd: "/k/rootfs.cpio".into(), boot_args: "console=ttyS0 quiet".into(), firmware: "/k/fw.bin".into() };
+    let s = Settings { ram: "64M".into(), steps_timer: true, steps_per_tick: "10".into(), disk: "/x/d.img".into(), audio_play: true, volume: "35".into(), wav: "/x/o.wav".into(), autorun: true, snapshot: "s.snap".into(), last_dir: "/x".into(), disk_size: "2M".into(), opensbi: true, kernel: "/k/Image".into(), initrd: "/k/rootfs.cpio".into(), boot_args: "console=ttyS0 quiet".into(), firmware: "/k/fw.bin".into(), theme: "contrast".into(), recent: vec!["/a/x.bin".into(), "/b/y.elf".into()] };
     assert_eq!(Settings::parse(&s.to_text()), s);
     assert_eq!(Settings::parse("garbage\nram = 8M\nunknown=1"), Settings { ram: "8M".into(), ..Settings::default() });
     let base = Settings::default();
@@ -1453,9 +1452,7 @@ fn text_fields_edit_at_the_cursor() {
     press(&mut app, KeyCode::Esc);
     // the settings dialog: RAM size is the sixth field
     app.do_action(Action::Settings);
-    for _ in 0..5 {
-        press(&mut app, KeyCode::Down);
-    }
+    press(&mut app, KeyCode::Down); // past the kernel fields, which are not in use
     press(&mut app, KeyCode::Left);
     press(&mut app, KeyCode::Backspace);
     let Modal::Settings(d) = &app.modal else { panic!("no settings") };
@@ -1587,7 +1584,8 @@ fn messages_stay_through_keys_fade_on_their_own_and_errors_are_red() {
         let buf = t.backend().buffer().clone();
         let row = (0..10u16).find(|&y| (0..60u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().contains("boom")).expect("the message is on screen");
         let x = (0..60u16).find(|&x| buf[(x, row)].symbol() == "b").unwrap();
-        assert_eq!(buf[(x, row)].fg == Color::Red, red, "error={err}");
+        let error_colour = pebble::tui::theme::Theme::named("dark").err.fg.unwrap();
+        assert_eq!(buf[(x, row)].fg == error_colour, red, "error={err}");
     }
     app.say("fine");
     assert!(!app.msg_err);
@@ -1608,5 +1606,231 @@ fn the_hint_line_shows_keys_and_keeps_the_important_ones_on_a_narrow_screen() {
         let last = s.lines().last().unwrap();
         assert!(has(last, "F10"), "Menu stays at {w} columns: {last:?}");
         assert!(last.chars().count() <= w as usize);
+    }
+}
+
+// ------------------------------------------------------------------ looks: themes, focus, colour, welcome
+
+fn buffer(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| ui::draw(f, app)).unwrap();
+    t.backend().buffer().clone()
+}
+
+/// Where `text` first appears on the screen: the column and row of its first character.
+fn find(buf: &ratatui::buffer::Buffer, text: &str) -> Option<(u16, u16)> {
+    let area = buf.area;
+    for y in 0..area.height {
+        let row: Vec<String> = (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+        let line = row.concat();
+        if let Some(byte) = line.find(text) {
+            return Some((line[..byte].chars().count() as u16, y));
+        }
+    }
+    None
+}
+
+#[test]
+fn the_pane_with_the_keyboard_has_a_heavy_border() {
+    let dir = tmp("focusborder");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    let s = lines_at(&mut app, 120, 40);
+    assert!(has(&s, "┏") && has(&s, "━"), "the console has the keyboard: {s}");
+    let line_of = |s: &str, title: &str| s.lines().find(|l| l.contains(title)).unwrap().to_string();
+    assert!(line_of(&s, "Console").contains('┏'));
+    assert!(!line_of(&s, "Disassembly").contains('┏'));
+    press(&mut app, KeyCode::F(2));
+    let s = lines_at(&mut app, 120, 40);
+    assert!(line_of(&s, "Disassembly").contains('┏'), "{s}");
+    assert!(!line_of(&s, "Console").contains('┏'), "{s}");
+    // the lower pane shows the focus whatever it is showing
+    press(&mut app, KeyCode::Tab);
+    app.do_action(Action::LowerCsrs);
+    let s = lines_at(&mut app, 120, 40);
+    assert!(line_of(&s, "CSRs").contains('┏'), "{s}");
+}
+
+#[test]
+fn instructions_and_memory_are_drawn_in_colours() {
+    use pebble::tui::theme::Theme;
+    let dir = tmp("colours");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    let th = Theme::named("dark");
+    let buf = buffer(&mut app, 120, 40);
+    // the second instruction, `lui t2, 0x10000`: not at the pc, so coloured by what its parts are
+    let (x, y) = find(&buf, "lui t2, 0x10000").expect("the listing");
+    assert_eq!(buf[(x, y)].fg, th.mnemonic.fg.unwrap(), "mnemonic");
+    assert_eq!(buf[(x + 4, y)].fg, th.reg.fg.unwrap(), "register");
+    assert_eq!(buf[(x + 8, y)].fg, th.imm.fg.unwrap(), "number");
+    // the instruction at the pc is one bold colour
+    let (x, y) = find(&buf, "lui t0, 0x11000").unwrap();
+    assert_eq!(buf[(x, y)].fg, th.pc.fg.unwrap());
+    assert_eq!(buf[(x + 5, y)].fg, th.pc.fg.unwrap());
+    // a zero register is faint, a register with something in it is not
+    let (x, y) = find(&buf, "zero ").unwrap();
+    assert_eq!(buf[(x + 5, y)].fg, th.zero.fg.unwrap());
+    let (x, y) = find(&buf, "sp   ").unwrap();
+    assert_ne!(buf[(x + 5, y)].fg, th.zero.fg.unwrap());
+    // zero bytes in memory are faint, other bytes are not
+    let (x, y) = find(&buf, "80000038  00").unwrap();
+    assert_eq!(buf[(x + 10, y)].fg, th.zero.fg.unwrap());
+    let (x, y) = find(&buf, "80000000  b7").unwrap();
+    assert_ne!(buf[(x + 10, y)].fg, th.zero.fg.unwrap());
+}
+
+#[test]
+fn a_branch_target_is_told_from_an_offset() {
+    // `beq t1, zero, 0x80000010` in the echo program: the address is a target, the register zero a register
+    use pebble::tui::theme::Theme;
+    let dir = tmp("target");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    let th = Theme::named("dark");
+    let buf = buffer(&mut app, 120, 40);
+    let (x, y) = find(&buf, "beq t1, zero, 0x80000020").unwrap();
+    assert_eq!(buf[(x, y)].fg, th.mnemonic.fg.unwrap());
+    assert_eq!(buf[(x + 8, y)].fg, th.reg.fg.unwrap(), "zero is a register");
+    assert_eq!(buf[(x + 14, y)].fg, th.target.fg.unwrap(), "the address");
+    let (x, y) = find(&buf, "lw t1, 176(t0)").unwrap();
+    assert_eq!(buf[(x + 7, y)].fg, th.imm.fg.unwrap(), "176 is an offset, not a target");
+    assert_eq!(buf[(x + 11, y)].fg, th.reg.fg.unwrap(), "the base register inside the brackets");
+}
+
+#[test]
+fn the_colours_are_a_setting_and_mono_has_none() {
+    use ratatui::style::Color;
+    let dir = tmp("themes");
+    let settings = Settings { theme: "mono".into(), ..settings_for(&dir, false) };
+    let mut app = App::new(Launch { settings, program: None, restore: None, config: Some(dir.join("config")) }).unwrap();
+    let buf = buffer(&mut app, 100, 24);
+    for y in 0..24 {
+        for x in 0..100 {
+            let c = &buf[(x, y)];
+            assert!(c.fg == Color::Reset && c.bg == Color::Reset, "colour at {x},{y}: {c:?}");
+        }
+    }
+    // the dialog lists them, Left and Right go through them, and OK keeps the choice
+    app.do_action(Action::Settings);
+    for _ in 0..pebble::tui::settings::FIELDS.len() {
+        if matches!(&app.modal, Modal::Settings(d) if d.field() == pebble::tui::settings::Field::Theme) {
+            break;
+        }
+        press(&mut app, KeyCode::Tab);
+    }
+    assert!(matches!(&app.modal, Modal::Settings(d) if d.field() == pebble::tui::settings::Field::Theme));
+    let s = screen(&mut app);
+    assert!(has(&s, "Colours") && has(&s, "< mono >"), "{s}");
+    press(&mut app, KeyCode::Right); // mono -> auto
+    press(&mut app, KeyCode::Right); // -> dark
+    press(&mut app, KeyCode::Right); // -> light
+    press(&mut app, KeyCode::Left); // -> dark
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::None));
+    assert_eq!(app.settings.theme, "dark");
+    assert_eq!(app.theme, pebble::tui::theme::Theme::dark());
+    assert!(std::fs::read_to_string(dir.join("config")).unwrap().contains("theme=dark"));
+    let buf = buffer(&mut app, 100, 24);
+    assert!((0..100).any(|x| buf[(x, 0)].bg != Color::Reset), "the menu bar has its colour back");
+}
+
+#[test]
+fn the_settings_are_grouped_and_mark_what_restarts_the_machine() {
+    let dir = tmp("groups");
+    let mut app = empty_app(&dir);
+    app.do_action(Action::Settings);
+    let s = lines_at(&mut app, 100, 40);
+    for head in ["Boot a kernel", "Machine", "Storage", "Sound", "Interface"] {
+        assert!(has(&s, &format!("── {head} ")), "{head}: {s}");
+    }
+    let line = |t: &str| s.lines().find(|l| l.contains(t)).unwrap().to_string();
+    assert!(line("RAM size").contains('↻') && line("Play sound").contains('↻'));
+    assert!(!line("Volume").contains('↻') && !line("Disk image").contains('↻'), "a disk and the volume change while it runs");
+    assert!(has(&s, "↻ restarts the machine"), "{s}");
+    assert!(has(&s, "[ ]") && !has(&s, "[ ] no"), "a switch is a box, not a box and a word: {s}");
+    // a short screen scrolls and keeps the selected field in view, with the heading above the first of a group
+    for _ in 0..40 {
+        press(&mut app, KeyCode::Tab);
+    }
+    let s = lines_at(&mut app, 100, 16);
+    assert!(has(&s, "Settings"), "{s}");
+}
+
+#[test]
+fn the_welcome_screen_lists_recent_programs_and_offers_the_kernel() {
+    let dir = tmp("welcome2");
+    let a = dir.join("a.bin");
+    let b = dir.join("b.bin");
+    std::fs::write(&a, echo_program()).unwrap();
+    std::fs::write(&b, echo_program()).unwrap();
+    let gone = dir.join("gone.bin");
+    let settings = Settings {
+        recent: vec![a.to_string_lossy().into_owned(), gone.to_string_lossy().into_owned(), b.to_string_lossy().into_owned()],
+        opensbi: true,
+        kernel: "/nowhere/Image".into(),
+        ..settings_for(&dir, false)
+    };
+    let mut app = App::new(Launch { settings, program: None, restore: None, config: Some(dir.join("config")) }).unwrap();
+    let s = lines_at(&mut app, 100, 30);
+    assert!(has(&s, "Open a program...") && has(&s, "Recent"), "{s}");
+    assert!(has(&s, " 1  a.bin") && has(&s, " 2  gone.bin") && has(&s, " 3  b.bin"), "{s}");
+    assert!(has(&s, "Boot Image (b)"), "the kernel from the settings: {s}");
+    let hint = s.lines().last().unwrap();
+    assert!(has(hint, "Open recent") && has(hint, "Boot kernel"), "{hint:?}");
+    // a recent program that is not there any more is said so and dropped
+    press(&mut app, KeyCode::Char('2'));
+    assert!(app.msg_err && app.msg.contains("gone.bin"), "{}", app.msg);
+    assert_eq!(app.settings.recent.len(), 2);
+    assert!(!has(&lines_at(&mut app, 100, 30), " 2  gone.bin"));
+    // a click, or the digit, opens one; it goes to the front of the list
+    lines_at(&mut app, 100, 30);
+    click_hit(&mut app, Hit::Recent(1));
+    wait(&mut app, "the program", |a| a.snap.is_some());
+    assert_eq!(app.program.as_ref().unwrap().name, "b.bin");
+    assert_eq!(std::path::Path::new(&app.settings.recent[0]).file_name().unwrap(), "b.bin");
+    let saved = std::fs::read_to_string(dir.join("config")).unwrap();
+    assert!(saved.contains("recent=") && saved.contains("b.bin"), "{saved}");
+    // a bad kernel is reported, not fatal
+    let mut app2 = App::new(Launch { settings: Settings { opensbi: true, kernel: "/nowhere/Image".into(), ..settings_for(&dir, false) }, ..Launch::default() }).unwrap();
+    assert!(app2.snap.is_none());
+    press(&mut app2, KeyCode::Char('b'));
+    assert!(app2.msg_err, "{}", app2.msg);
+}
+
+#[test]
+fn the_display_is_shown_smaller_or_larger_to_fit_and_says_by_how_much() {
+    use pebble::tui::machine::Fb;
+    let dir = tmp("display");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    app.do_action(Action::LayoutScreen);
+    let frame = |w: usize, h: usize| {
+        let mut pixels = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&[(y * 255 / h) as u8, (x * 255 / w) as u8, 128, 255]);
+            }
+        }
+        std::sync::Arc::new(Fb { width: w, height: h, pixels })
+    };
+    // a big frame is reduced (the title says so), and fills the pane's width or height
+    app.snap.as_mut().unwrap().fb = Some(frame(640, 480));
+    let s = lines_at(&mut app, 100, 30);
+    assert!(has(&s, "Display 640x480 (1/") , "{s}");
+    let buf = buffer(&mut app, 100, 30);
+    assert!(find(&buf, "▀").is_some());
+    // a small one is enlarged by whole times
+    app.snap.as_mut().unwrap().fb = Some(frame(20, 10));
+    let s = lines_at(&mut app, 100, 30);
+    assert!(has(&s, "Display 20x10 (x"), "{s}");
+    // one that just fits is shown as it is, with no note
+    app.snap.as_mut().unwrap().fb = Some(frame(60, 40));
+    let s = lines_at(&mut app, 100, 30);
+    assert!(has(&s, "Display 60x40 ") && !has(&s, "Display 60x40 ("), "{s}");
+    // and none of it breaks on tiny panes
+    for (w, h) in [(3, 3), (10, 4), (1, 1)] {
+        app.snap.as_mut().unwrap().fb = Some(frame(640, 480));
+        lines_at(&mut app, w, h);
     }
 }

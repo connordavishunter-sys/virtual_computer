@@ -184,8 +184,15 @@ or the keyboard.
   focused pane to the whole screen. In a window under 84 columns the registers and the lower pane have no room: zoom
   to them with F2 and Alt-Z. Text fields (settings, file name, address) edit at a cursor: arrows, Home, End, Delete,
   Ctrl-W, Ctrl-U, Ctrl-K, and Ctrl-Left/Right by word. Status messages fade after a few seconds; errors are red.
+- **Looks**: the pane that has the keyboard has a heavy border as well as a colour. The disassembly colours mnemonics,
+  registers, numbers and branch targets; memory and registers dim zeros and mark what the last step changed. A frame on
+  the display is averaged down to fit the pane (or enlarged by whole times when it is small), and the title says by how
+  much. The welcome screen lists the last programs opened (`1` to `9`, or click) and a button for the kernel in the
+  settings (`b`). File > Settings > Colours picks `auto`, `dark`, `light`, `contrast` (bold, for hard-to-read screens) or
+  `mono` (no colour at all; `auto` is `mono` when `NO_COLOR` is set). The settings dialog is grouped, marks with ↻ what
+  restarts the machine, and Tab skips the fields that do not apply.
 - The machine runs on its own thread, so a program that spins or sleeps in `wfi` never freezes the interface.
-  The code is in `src/tui/` (`app` state and input, `ui` drawing, `machine` the worker, `picker`, `settings`, `input` line editing).
+  The code is in `src/tui/` (`app` state and input, `ui` drawing, `machine` the worker, `picker`, `settings`, `input` line editing, `theme` the colours).
 
 ## Command line
 

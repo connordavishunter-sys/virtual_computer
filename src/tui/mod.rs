@@ -9,6 +9,7 @@ pub mod input;
 pub mod machine;
 pub mod picker;
 pub mod settings;
+pub mod theme;
 pub mod ui;
 
 pub use app::{App, Launch};
