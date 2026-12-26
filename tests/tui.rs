@@ -144,6 +144,10 @@ fn it_starts_on_a_welcome_screen_with_a_menu_bar() {
     let s = lines.join("\n");
     assert!(has(&s, "No program is loaded."), "{s}");
     assert!(has(&s, "Open a program..."), "{s}");
+    assert!(has(&s, "█▀█ █▀▀ █▄▄ █▄▄ █   █▀▀"), "the name, when there is room: {s}");
+    // a short window drops the name, not the button or the hints
+    let short = render(&mut app, 100, 14).join("\n");
+    assert!(!has(&short, "█▀█") && has(&short, "Open a program...") && has(&short, "F10 menus"), "{short}");
     assert!(app.backend.is_none());
 }
 

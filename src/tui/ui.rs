@@ -364,45 +364,67 @@ fn draw_hint(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// The name in block letters, two rows tall.
+const WORDMARK: [&str; 2] = ["█▀█ █▀▀ █▄▄ █▄▄ █   █▀▀", "█▀▀ ██▄ █▄█ █▄█ █▄▄ ██▄"];
+
 fn draw_welcome(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let th = app.theme;
     let s = &app.settings;
     let boots = s.boots();
     let recent: Vec<&String> = s.recent.iter().take(9).collect();
     // the rows, from the top of the box: what they are is easiest to see in the order drawn
-    let open_y = 5u16;
-    let boot_y = open_y + 2;
-    let after_buttons = if boots { boot_y + 2 } else { open_y + 2 };
-    let recent_y = after_buttons;
-    let foot_y = recent_y + if recent.is_empty() { 0 } else { 1 + recent.len() as u16 + 1 };
+    let rows = |t: u16| {
+        let open_y = 5 + t;
+        let boot_y = open_y + 2;
+        let recent_y = if boots { boot_y + 2 } else { open_y + 2 };
+        let foot_y = recent_y + if recent.is_empty() { 0 } else { 1 + recent.len() as u16 + 1 };
+        (open_y, boot_y, recent_y, foot_y)
+    };
+    // the name is drawn when there is room for it, above everything else
+    let art = if area.height >= rows(2).3 + 4 { 2 } else { 0 };
+    let (open_y, boot_y, recent_y, foot_y) = rows(art);
     let r = centered(area, 64, foot_y + 4);
-    let block = pane(&th, " Pebble ", true);
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(th.border_focus);
     let inner = block.inner(r);
     f.render_widget(block, r);
     let row = |y: u16| Rect::new(inner.x, inner.y + y, inner.width, 1);
     let ok = |y: u16| y < inner.height;
-    if ok(1) {
-        f.render_widget(Paragraph::new("A 64-bit RISC-V computer (RV64IMAC, Sv39)").centered(), row(1));
+    if art > 0 {
+        for (i, line) in WORDMARK.iter().enumerate() {
+            if ok(1 + i as u16) {
+                f.render_widget(Paragraph::new(Line::styled(*line, th.title_focus)).centered(), row(1 + i as u16));
+            }
+        }
     }
-    if ok(3) {
-        f.render_widget(Paragraph::new("No program is loaded.").centered(), row(3));
+    if ok(1 + art) {
+        f.render_widget(Paragraph::new(Line::styled("A 64-bit RISC-V computer (RV64IMAC, Sv39)", th.dim)).centered(), row(1 + art));
     }
-    let centered_button = |f: &mut Frame, hits: &mut Hits, y: u16, label: &str, hit: Hit| {
+    if ok(3 + art) {
+        f.render_widget(Paragraph::new("No program is loaded.").centered(), row(3 + art));
+    }
+    // the buttons are as wide as the longer label, the main one lit
+    let open_label = "Open a program...".to_string();
+    let boot_label = boots.then(|| {
+        let name = std::path::Path::new(s.kernel.trim()).file_name().map_or_else(|| s.kernel.clone(), |n| n.to_string_lossy().into_owned());
+        format!("Boot {} (b)", fit(&name, 30))
+    });
+    let label_w = open_label.chars().count().max(boot_label.as_ref().map_or(0, |l| l.chars().count()));
+    let centered_button = |f: &mut Frame, hits: &mut Hits, y: u16, label: &str, hit: Hit, style: Style| {
         if !ok(y) {
             return;
         }
-        let bw = label.chars().count() as u16 + 2;
+        let bw = (label_w + 4) as u16;
         let b = Rect::new(inner.x + inner.width.saturating_sub(bw) / 2, inner.y + y, bw.min(inner.width), 1);
-        f.render_widget(Paragraph::new(format!("[{label}]")).style(th.bar_lit), b);
+        f.render_widget(Paragraph::new(format!("  {label:^label_w$}  ")).style(style), b);
         hits.push((b, hit));
     };
-    centered_button(f, hits, open_y, " Open a program... ", Hit::OpenProgramButton);
-    if boots {
-        let name = std::path::Path::new(s.kernel.trim()).file_name().map_or_else(|| s.kernel.clone(), |n| n.to_string_lossy().into_owned());
-        centered_button(f, hits, boot_y, &format!(" Boot {} (b) ", fit(&name, 30)), Hit::BootButton);
+    centered_button(f, hits, open_y, &open_label, Hit::OpenProgramButton, th.bar_lit);
+    if let Some(label) = &boot_label {
+        centered_button(f, hits, boot_y, label, Hit::BootButton, th.bar);
     }
     if !recent.is_empty() && ok(recent_y) {
-        f.render_widget(Paragraph::new(Line::styled(" Recent", th.dim)), row(recent_y));
+        let rule = "─".repeat((inner.width as usize).saturating_sub(10));
+        f.render_widget(Paragraph::new(Line::from(vec![Span::styled(" Recent ", th.dim), Span::styled(rule, th.border)])), row(recent_y));
         for (i, path) in recent.iter().enumerate() {
             let y = recent_y + 1 + i as u16;
             if !ok(y) {
