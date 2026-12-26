@@ -1,0 +1,25 @@
+#!/bin/sh
+# clang for the Pebble userland: riscv64, rv64imac (no F or D, so soft float), static, musl.
+# It stands in for gcc in other people's build systems (BusyBox, CoreMark). It needs
+#   MUSL_SYS  a musl install (include/, lib/crt1.o, lib/libc.a), with the kernel headers added
+#   MUSL_RT   a directory holding libclang_rt.builtins-riscv64.a (the soft-float and 128-bit helpers)
+sys=${MUSL_SYS:?MUSL_SYS is not set}
+rt=${MUSL_RT:?MUSL_RT is not set}
+res=$(clang -print-resource-dir)
+t="--target=riscv64-linux-musl -march=rv64imac -mabi=lp64 -mno-relax -mcmodel=medany -fno-pic -fno-pie"
+inc="-nostdinc -isystem $sys/include -isystem $res/include"
+mode=link
+for a in "$@"; do
+    case $a in
+    -c | -S | -E | -M | -MM) mode=compile ;;
+    # questions to the compiler, and partial links (BusyBox joins its objects with "cc -nostdlib -r")
+    -print* | -dump* | --version | -v | -r | -Wl,-r) mode=query ;;
+    esac
+done
+case $mode in
+query) exec clang $t -fuse-ld=lld "$@" ;;
+compile) exec clang $t $inc -Wno-unused-command-line-argument "$@" ;;
+link) exec clang $t $inc -fuse-ld=lld -nostdlib -static -Wno-unused-command-line-argument \
+    "$sys/lib/crt1.o" "$sys/lib/crti.o" "$@" -L"$sys/lib" \
+    "$rt/libclang_rt.builtins-riscv64.a" -lc "$rt/libclang_rt.builtins-riscv64.a" "$sys/lib/crtn.o" ;;
+esac

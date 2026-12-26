@@ -1,0 +1,19 @@
+#!/bin/sh
+# bench [full|quick]: the clock speed, then CoreMark.
+#   full   CoreMark picks its own iteration count and runs 10 to 20 s: a valid score
+#   quick  1000 iterations, about a second at 100 MIPS: CoreMark calls it invalid, the number is still comparable
+mode=${1:-full}
+case $mode in
+full) iterations=0 ;;
+quick) iterations=1000 ;;
+[0-9]*) iterations=$mode ;;
+*)
+    echo "usage: bench [full|quick|ITERATIONS]" >&2
+    exit 2
+    ;;
+esac
+echo "== mhz =="
+mhz || exit 1
+echo
+echo "== CoreMark ($mode) =="
+coremark.exe 0x0 0x0 0x66 "$iterations"

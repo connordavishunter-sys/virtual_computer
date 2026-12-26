@@ -186,7 +186,7 @@ pebble fs ...                   the file system on a disk image (below)
 ```
 
 `run` options: `--ram SIZE` (16M), `--trace`, `--input FILE`, `--disk FILE` with `--disk-size SIZE` to make
-it, `--audio`, `--volume N`, `--wav FILE`, `--max-steps N`, `--steps-timer N`, `--dump` (registers at the end), `--save FILE`,
+it, `--audio`, `--volume N`, `--wav FILE`, `--max-steps N`, `--steps-timer N`, `--dump` (registers at the end), `--stats` (instructions, seconds and MIPS at the end), `--save FILE`,
 `--restore FILE`. Guest output goes to stdout, traces to stderr. The exit status is the guest's
 `SYS_EXIT` value.
 
@@ -244,15 +244,51 @@ powers the machine off through the SBI. The kernel and root file system are not 
 builds them with LLVM (clang, ld.lld, nothing else), from a Linux source tree you have:
 
 ```
-linux/build.sh /path/to/linux-7.3.5 /tmp/pebble-linux      # about a minute: Image (2.5 MB) and initramfs.cpio
+linux/build.sh /path/to/linux-7.3.5 /tmp/pebble-linux      # a few minutes: Image (2.7 MB), initramfs.cpio and rootfs.cpio
 pebble boot /tmp/pebble-linux/Image --initrd /tmp/pebble-linux/initramfs.cpio
 ```
 
 `linux/config.fragment` is what is added to `make tinyconfig` (64-bit RISC-V, no FPU or SMP, the 16550 console,
-an initramfs, the syscon power-off), and `linux/init.c` is the `/init`: it uses system calls only, no C library. It
-prints what the kernel reports (`/proc/cpuinfo`, `/proc/meminfo`, `/proc/interrupts`), times a 20 ms sleep, echoes
-lines typed on the console until you type `exit`, and powers off. It boots in under a second. There is no shell or
-busybox yet: that needs a RISC-V C library to build against.
+an initramfs, `#!` scripts, the syscon power-off), and `linux/init.c` is the tiny `/init` in `initramfs.cpio`: it uses
+system calls only, no C library. It prints what the kernel reports (`/proc/cpuinfo`, `/proc/meminfo`, `/proc/interrupts`),
+times a 20 ms sleep, echoes lines typed on the console until you type `exit`, and powers off. It boots in under a second.
+
+**BusyBox, CoreMark and a clock speed.** `build.sh` also makes `rootfs.cpio`, a real root file system, with
+[linux/userland.sh](linux/userland.sh) (you can run that on its own: `linux/userland.sh LINUX_SOURCE_DIR OUT_DIR`).
+It needs no cross compiler and no C library from your distribution. It downloads musl, BusyBox, CoreMark and LLVM's
+compiler-rt builtins (checked against hashes in the script, kept in `OUT/dl`) and builds them with clang and lld for
+`rv64imac`, static and soft-float: musl first, with the kernel's headers from the source tree you gave, then everything
+else against it (`linux/musl-clang` is the compiler wrapper). The whole thing takes a couple of minutes.
+
+```
+pebble boot /tmp/pebble-linux/Image --initrd /tmp/pebble-linux/rootfs.cpio       # a shell, on the console
+pebble boot /tmp/pebble-linux/Image --initrd /tmp/pebble-linux/rootfs.cpio --append "console=ttyS0 bench" --stats
+```
+
+The first gives an `ash` prompt over BusyBox 1.37 (about 400 applets: `ls`, `ps`, `free`, `awk`, `sed`, `vi`, ...), started by
+BusyBox's own `init` from `/etc/inittab`. In it:
+
+| | |
+|---|---|
+| `mhz` | **an approximate clock speed**: loops with a known number of instructions per pass (ALU, loads and stores, multiplies), timed against the kernel's clock, reported as millions of instructions per second, which is MHz for a core that does one instruction per cycle (Pebble has no cycles). The first line is the answer. `mhz -t MS -n ROUNDS` runs longer and takes the best. With `--steps-timer N` the clock is the instruction count, so `mhz` reports the speed that setting gives the machine instead of the host's. |
+| `coremark.exe` | [CoreMark](https://www.eembc.org/coremark/) 1.0, built with clang `-O2`. `coremark.exe 0x0 0x0 0x66 0` picks its own iteration count and runs 10 to 20 seconds (a valid score); a number instead of the last `0` fixes the count. The checksums it prints (`crclist 0xe714`, `crcmatrix 0x1fd7`, `crcstate 0x8e3a`) are the right ones only if the CPU computed everything correctly. |
+| `bench` | `mhz`, then CoreMark. `bench quick` runs 1000 iterations (a few seconds; CoreMark calls that an invalid run, the number is still comparable). |
+
+Booting with `bench` (or `bench=quick`) on the kernel command line runs it at start-up and powers the machine off, and
+`--stats` makes `pebble run` or `boot` print the instructions executed, the time and the MIPS at the end (idle time
+counts, so it is the whole run's average, not the peak). On the development machine (a 20-thread desktop, release build) that gives:
+
+```
+approx. clock speed: 67 MHz (if one instruction takes one cycle)
+  alu            75.8 MIPS
+  load/store     50.8 MIPS
+  mul/div        73.8 MIPS
+CoreMark 1.0 : 199.84 / clang 23.1.7 -O2 -DPERFORMANCE_RUN=1 -DMULTITHREAD=1 / Heap       (3.0 CoreMark/MHz)
+```
+
+The two agree: 3 CoreMark per MHz is ordinary for a small in-order RISC-V core, so the 67 MHz that `mhz` reports and the
+200 CoreMark are the same measurement from two sides. Both are the emulator's speed on that host; nothing here is a model of
+how fast a real chip would run.
 
 `tests/sbi/payload.c` is a small supervisor-mode program that shows what a kernel gets: it calls the SBI (version,
 extension probing, the debug console, a timer interrupt, shutdown), turns Sv39 paging on and takes page faults.
@@ -326,7 +362,8 @@ pseudo-terminal, checking that it takes the screen and the mouse and gives them 
 the device tree (decompiled with `dtc` when it is installed), the boot loader, and real boots: OpenSBI starting
 `tests/sbi/bin/payload.elf` and its transcript (skipped when no OpenSBI firmware is installed), and Linux, when
 `PEBBLE_LINUX` names a directory holding `Image` and `initramfs.cpio` (from `linux/build.sh`): the test checks the
-kernel's messages, a line typed on the console and the power-off.
+kernel's messages, a line typed on the console and the power-off; and, when `rootfs.cpio` is there too, BusyBox: a shell
+session that runs `awk`, `mhz` and CoreMark and checks CoreMark's checksums.
 
 The rest: `tests/rv_basic.rs` (instruction edge cases, the disassembler, the CLI), `tests/devices.rs`
 (UART output, keyboard, disk, sound, timer, PIT/PLIC interrupts, snapshots, ELF loading), `tests/audio.rs`
@@ -340,8 +377,7 @@ debugger and TUI (the new terminal interface above replaces its debugger), a mon
 assembly, are kept in [legacy/](legacy/) (with their old README and tests) and are **not built**. The
 devices kept their registers so that these can be ported. Next steps, roughly in order:
 
-1. A **root file system and a shell** for Linux (busybox or similar; it needs a RISC-V C library, or a prebuilt static
-   binary), and a disk the kernel can use.
+1. A **disk the kernel can use** (the root file system is an initramfs for now, and is gone when the machine stops).
 2. Describing the disk, display and sound in the device tree, with drivers for them (a virtio-mmio disk would let
    Linux use `--disk` without a custom driver).
 3. A RISC-V assembler and the monitor and Forth ported to it; the guest file-system library.

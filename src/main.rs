@@ -45,6 +45,7 @@ RUN OPTIONS:
   --max-steps N      stop after N steps
   --steps-timer N    make the timer tick once per N instructions instead of by the host clock (deterministic)
   --dump             print registers when the program ends
+  --stats            print instructions executed, time taken and MIPS when the program ends
   --restore FILE     start from a snapshot (the program is still loaded first)
   --save FILE        write a snapshot when the run ends (including at --max-steps)
 
@@ -458,6 +459,7 @@ struct RunOpts {
     max_steps: Option<u64>,
     steps_timer: Option<u64>,
     dump: bool,
+    stats: bool,
     input: Option<String>,
     restore: Option<String>,
     save: Option<String>,
@@ -479,6 +481,7 @@ fn parse_run(args: &[String], boot: bool) -> Result<RunOpts, String> {
         max_steps: None,
         steps_timer: None,
         dump: false,
+        stats: false,
         input: None,
         restore: None,
         save: None,
@@ -512,6 +515,7 @@ fn parse_run(args: &[String], boot: bool) -> Result<RunOpts, String> {
                 }
             }
             "--dump" => o.dump = true,
+            "--stats" => o.stats = true,
             "--audio" => o.audio.play = true,
             "--wav" => o.audio.wav = Some(it.next().ok_or("--wav needs a file")?.clone()),
             "--volume" => {
@@ -627,6 +631,7 @@ fn cmd_run(args: &[String], boot: bool) -> Result<i32, String> {
     }
 
     let limit = o.max_steps.unwrap_or(u64::MAX);
+    let (started, steps_at_start) = (std::time::Instant::now(), cpu.steps);
     let code = loop {
         if cpu.steps >= limit {
             cpu.flush();
@@ -656,6 +661,10 @@ fn cmd_run(args: &[String], boot: bool) -> Result<i32, String> {
         }
     };
     cpu.flush();
+    if o.stats {
+        let (secs, steps) = (started.elapsed().as_secs_f64(), cpu.steps - steps_at_start);
+        eprintln!("{steps} instructions in {secs:.2} s: {:.1} MIPS", steps as f64 / secs.max(1e-9) / 1e6);
+    }
     // let the notes still queued play out (a WAV file gets its header, a player is waited for)
     for problem in cpu.audio_finish() {
         eprintln!("{problem}");

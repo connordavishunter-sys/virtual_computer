@@ -1,0 +1,22 @@
+#!/bin/sh
+# System start-up: the file systems, a host name, and (with "bench" on the kernel command line)
+# a benchmark run that powers the machine off when it is done.
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /tmp /run
+mount -t tmpfs tmpfs /tmp
+hostname pebble
+
+bench=
+for arg in $(cat /proc/cmdline); do
+    case $arg in
+    bench) bench=full ;;
+    bench=*) bench=${arg#bench=} ;;
+    esac
+done
+if [ -n "$bench" ]; then
+    /bin/sh /bin/bench "$bench"
+    echo "bench: powering off"
+    poweroff -f
+fi

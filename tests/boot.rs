@@ -687,3 +687,50 @@ fn linux_boots_under_opensbi_runs_init_and_powers_off() {
     let slept: u64 = text.split("init: slept ").nth(1).and_then(|s| s.split(' ').next()).and_then(|n| n.parse().ok()).expect("no sleep line");
     assert!((20..500).contains(&slept), "slept {slept} ms");
 }
+
+#[test]
+fn linux_boots_busybox_and_runs_mhz_and_coremark() {
+    // needs rootfs.cpio from linux/build.sh (or linux/userland.sh) next to the kernel Image
+    let Some(dir) = std::env::var_os("PEBBLE_LINUX") else {
+        eprintln!("PEBBLE_LINUX is not set: skipping the BusyBox boot");
+        return;
+    };
+    let dir = Path::new(&dir);
+    let Ok(rootfs) = std::fs::read(dir.join("rootfs.cpio")) else {
+        eprintln!("no rootfs.cpio in PEBBLE_LINUX: skipping the BusyBox boot");
+        return;
+    };
+    let Some(firmware) = firmware() else { return };
+    let image = std::fs::read(dir.join("Image")).unwrap();
+    let out = Buf::default();
+    // BusyBox's ash (arithmetic, a pipe, a loop), an applet that needs floating point, mhz,
+    // and CoreMark, whose checksums prove the arithmetic came out right; then power off
+    let script = "echo $((6*7)) | tr 4 x\n\
+                  for i in 1 2 3; do echo n$i; done\n\
+                  awk 'BEGIN{printf \"%.3f\\n\", sqrt(2)}'\n\
+                  mhz -t 50 -n 1\n\
+                  coremark.exe 0x0 0x0 0x66 50\n\
+                  poweroff -f\n";
+    let keys = Typed { text: script.as_bytes().to_vec(), at: 0, after: Duration::from_secs(4), waited: false };
+    let mut cpu = Cpu::new(128 << 20, Box::new(keys), Box::new(out.clone()));
+    boot::load(&mut cpu, &BootImage { firmware: &firmware, kernel: &image, initrd: Some(&rootfs), bootargs: "console=ttyS0 earlycon" }).unwrap();
+    let r = cpu.run(8_000_000_000);
+    cpu.flush();
+    let text = out.text();
+    assert_eq!(r, Ok(0), "{text}");
+    for want in [
+        "Run /init as init process",
+        "BusyBox on Pebble",
+        "x2",
+        "n3",
+        "1.414",
+        "approx. clock speed:",
+        "MIPS",
+        "[0]crclist       : 0xe714",
+        "[0]crcmatrix     : 0x1fd7",
+        "[0]crcstate      : 0x8e3a",
+        "reboot: Power down",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+}

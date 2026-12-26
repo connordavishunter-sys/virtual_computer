@@ -1,0 +1,9 @@
+
+  BusyBox on Pebble: RV64IMAC, Linux, musl.
+
+    mhz            an approximate clock speed (millions of instructions per second)
+    bench          mhz, then CoreMark for 10+ seconds      (bench quick: a short CoreMark run)
+    coremark.exe   CoreMark itself: coremark.exe 0x0 0x0 0x66 ITERATIONS    (0 picks a count)
+    resize         tell the guest how big this window is (do it after changing the window)
+    poweroff       stop the machine
+

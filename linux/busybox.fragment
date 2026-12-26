@@ -1,0 +1,9 @@
+# Settings for BusyBox, on top of `make defconfig`: static, no x86-only code, and the one applet
+# (tc) that does not build against these kernel headers.
+STATIC=y
+STATIC_LIBGCC=n
+SHA1_HWACCEL=n
+SHA256_HWACCEL=n
+TC=n
+# clang drops the stores BusyBox makes to its "constant" globals pointer (libbb.h explains); this is the switch it offers
+EXTRA_CFLAGS="-DBB_GLOBAL_CONST="

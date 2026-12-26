@@ -3,4 +3,5 @@ linux/out/
 linux/Image
 linux/init
 linux/initramfs.*
+linux/rootfs.*
 linux/k/

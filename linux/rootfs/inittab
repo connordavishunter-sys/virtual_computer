@@ -1,0 +1,6 @@
+# BusyBox init: /init is the busybox binary itself.
+::sysinit:/bin/sh /etc/init.d/rcS
+# a shell on the serial console, as a login shell (the dash makes it one), with the console as its terminal
+ttyS0::respawn:-/bin/sh
+::ctrlaltdel:/bin/poweroff
+::shutdown:/bin/umount -a -r

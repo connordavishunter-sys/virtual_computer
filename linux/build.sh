@@ -1,8 +1,10 @@
 #!/bin/sh
 # Build a RISC-V Linux kernel Image for Pebble and a tiny initramfs, with LLVM (clang, ld.lld).
 #   linux/build.sh LINUX_SOURCE_DIR [OUT_DIR]
-# The kernel is built out of tree (the source is not touched). Results: OUT/Image, OUT/initramfs.cpio.
-# Run it with: pebble boot OUT/Image --initrd OUT/initramfs.cpio
+# The kernel is built out of tree (the source is not touched). Results: OUT/Image, OUT/initramfs.cpio (a
+# tiny /init, which is what the test suite boots) and OUT/rootfs.cpio (BusyBox, CoreMark and mhz: userland.sh).
+# Run them with: pebble boot OUT/Image --initrd OUT/initramfs.cpio
+#            or: pebble boot OUT/Image --initrd OUT/rootfs.cpio
 set -e
 src=$(realpath "${1:?usage: build.sh LINUX_SOURCE_DIR [OUT_DIR]}")
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,3 +28,4 @@ LIST
 "$out/k/usr/gen_init_cpio" "$out/initramfs.list" > "$out/initramfs.cpio"
 cp "$out/k/arch/riscv/boot/Image" "$out/Image"
 ls -l "$out/Image" "$out/initramfs.cpio"
+"$here/userland.sh" "$src" "$out"
