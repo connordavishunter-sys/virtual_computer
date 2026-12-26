@@ -42,6 +42,7 @@ pub enum Lower {
     Memory,
     Screen,
     Csrs,
+    Breaks,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,8 +76,11 @@ pub enum Action {
     LowerMemory,
     LowerScreen,
     LowerCsrs,
+    LowerBreaks,
+    RunToCursor,
     FollowPc,
     ZoomPane,
+    Palette,
     Keys,
     About,
 }
@@ -142,6 +146,7 @@ pub const MENUS: [MenuDef; 5] = [
             item("Pause", "F6", Action::Pause),
             item("Step", "F7", Action::Step),
             item("Step 10", "F8", Action::Step10),
+            item("Run to cursor", "u", Action::RunToCursor),
             SEP,
             item("Reset", "F9", Action::Reset),
             SEP,
@@ -161,6 +166,7 @@ pub const MENUS: [MenuDef; 5] = [
             item("Memory pane", "", Action::LowerMemory),
             item("Display pane", "", Action::LowerScreen),
             item("CSR pane", "", Action::LowerCsrs),
+            item("Breakpoint list", "", Action::LowerBreaks),
             SEP,
             item("Follow PC", ".", Action::FollowPc),
             item("Zoom pane", "Alt-Z", Action::ZoomPane),
@@ -169,9 +175,24 @@ pub const MENUS: [MenuDef; 5] = [
     MenuDef {
         title: "Help",
         hot: 'h',
-        items: &[item("Keys", "F1", Action::Keys), item("About Pebble", "", Action::About)],
+        items: &[item("Command palette...", "Alt-P", Action::Palette), item("Keys", "F1", Action::Keys), item("About Pebble", "", Action::About)],
     },
 ];
+
+/// For each item of a menu, the place in its label (a character index) of the letter that picks it
+/// with the keyboard: the first letter that no earlier item has taken. Separators have none.
+pub fn mnemonics(def: &MenuDef) -> Vec<Option<usize>> {
+    let mut taken: Vec<char> = Vec::new();
+    def.items
+        .iter()
+        .map(|it| {
+            it.action?;
+            let (i, c) = it.label.chars().enumerate().find(|(_, c)| c.is_ascii_alphanumeric() && !taken.contains(&c.to_ascii_lowercase()))?;
+            taken.push(c.to_ascii_lowercase());
+            Some(i)
+        })
+        .collect()
+}
 
 /// An open menu: which one, and which item is lit.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,6 +211,14 @@ pub enum Hit {
     LowerPane,
     /// The address column of a disassembly row: click to toggle a breakpoint.
     DisGutter(u64),
+    /// The text of a listing row: click to make it the cursor.
+    DisRow(u64),
+    /// The border between the console and the listing: drag to resize.
+    Splitter,
+    /// A row of the breakpoint list: click to see it in the listing.
+    BreakRow(u64),
+    /// The × of a row of the breakpoint list.
+    BreakDel(u64),
     OpenProgramButton,
     /// The welcome screen's button for the kernel in the settings.
     BootButton,
@@ -207,6 +236,8 @@ pub enum Hit {
     PromptOk,
     PromptCancel,
     MsgOk,
+    /// A row of the command palette.
+    PaletteRow(usize),
     ConfirmYes,
     ConfirmNo,
     /// Inside a dialog, swallowing clicks that miss every control.
@@ -251,6 +282,32 @@ impl Message {
     }
 }
 
+/// The command palette: type a few letters of what to do, pick it from the list.
+#[derive(Default)]
+pub struct Palette {
+    pub text: String,
+    pub cursor: usize,
+    pub sel: usize,
+    pub scroll: usize,
+    /// How many rows the list shows (the drawing sets it, for paging).
+    pub rows: usize,
+}
+
+/// One thing the palette can do.
+#[derive(Clone, Copy, Debug)]
+pub struct PaletteItem {
+    pub menu: &'static str,
+    pub label: &'static str,
+    pub key: &'static str,
+    pub action: Action,
+}
+
+/// Do all of `needle`'s letters appear in `hay`, in order (ignoring case)?
+fn subsequence(hay: &str, needle: &str) -> bool {
+    let mut h = hay.chars().flat_map(char::to_lowercase);
+    needle.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).all(|n| h.any(|c| c == n))
+}
+
 /// What a confirmation dialog does when it is agreed to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ConfirmKind {
@@ -264,6 +321,8 @@ pub struct Confirm {
     /// The label of the button that agrees.
     pub yes: &'static str,
     pub kind: ConfirmKind,
+    /// The agreeing button has the keyboard (Enter), not Cancel.
+    pub yes_focused: bool,
 }
 
 pub enum Modal {
@@ -274,6 +333,7 @@ pub enum Modal {
     Prompt(Prompt),
     Message(Message),
     Confirm(Confirm),
+    Palette(Palette),
 }
 
 /// How to start.
@@ -308,6 +368,11 @@ pub struct App {
     pub console: Console,
     /// Rows scrolled back from the newest console output.
     pub console_scroll: usize,
+    /// Where the console's text is on the screen (set when it is drawn; empty when it is not shown).
+    pub console_inner: Rect,
+    /// The text selected with the mouse: its two ends as (row, column) in the console's view.
+    pub selection: Option<((usize, usize), (usize, usize))>,
+    sel_anchor: Option<(usize, usize)>,
     pub focus: Focus,
     pub layout: Layout,
     /// The debugger shows only the focused pane, as big as the screen.
@@ -319,6 +384,13 @@ pub struct App {
     pub mem_bpr: usize,
     /// The disassembly's first address when it is not following the program counter.
     pub dis_anchor: Option<u64>,
+    /// The listing row last clicked: where "run to cursor" goes.
+    pub dis_cursor: Option<u64>,
+    /// The console's share of the debugger's left column, in percent, when the user has dragged it.
+    pub split: Option<u16>,
+    /// The left column of the debugger as last drawn, to turn a drag into a share.
+    pub split_area: Rect,
+    split_drag: bool,
     pub dis_shift: i32,
     pub dis_rows: usize,
     pub reg_scroll: usize,
@@ -461,6 +533,9 @@ impl App {
             prev_mem: (0, Vec::new()),
             console: Console::new(),
             console_scroll: 0,
+            console_inner: Rect::default(),
+            selection: None,
+            sel_anchor: None,
             focus: Focus::Console,
             layout: Layout::Debugger,
             zoom: false,
@@ -470,6 +545,10 @@ impl App {
             mem_rows: 8,
             mem_bpr: 16,
             dis_anchor: None,
+            dis_cursor: None,
+            split: None,
+            split_area: Rect::default(),
+            split_drag: false,
             dis_shift: 0,
             dis_rows: 16,
             reg_scroll: 0,
@@ -660,6 +739,7 @@ impl App {
         let Some(b) = &self.backend else { return };
         let bytes = std::mem::take(&mut *lock(&b.out));
         if !bytes.is_empty() {
+            self.selection = None; // what it was on is not where it was
             self.console.feed(&bytes);
             // what the guest asked the terminal (where is the cursor, how big is the screen) is typed back
             let replies = self.console.take_replies();
@@ -734,9 +814,10 @@ impl App {
         let has = self.backend.is_some();
         let state = self.state();
         match a {
-            Action::OpenProgram | Action::AttachDisk | Action::Settings | Action::Quit | Action::Keys | Action::About => true,
+            Action::OpenProgram | Action::AttachDisk | Action::Settings | Action::Quit | Action::Keys | Action::About | Action::Palette => true,
             Action::LayoutDebugger | Action::LayoutConsole | Action::LayoutScreen => true,
-            Action::LowerMemory | Action::LowerScreen | Action::LowerCsrs => true,
+            Action::LowerMemory | Action::LowerScreen | Action::LowerCsrs | Action::LowerBreaks => true,
+            Action::RunToCursor => matches!(state, Some(RunState::Paused)),
             Action::ReloadProgram => self.program_path.is_some(),
             Action::BootKernel => self.settings.boots(),
             Action::DetachDisk => !self.active.disk.trim().is_empty(),
@@ -761,11 +842,34 @@ impl App {
             Action::LowerMemory => self.lower == Lower::Memory,
             Action::LowerScreen => self.lower == Lower::Screen,
             Action::LowerCsrs => self.lower == Lower::Csrs,
+            Action::LowerBreaks => self.lower == Lower::Breaks,
             Action::FollowPc => self.dis_anchor.is_none(),
             Action::ZoomPane => self.zoom,
             Action::Mute => self.volume_now() == 0,
             _ => false,
         }
+    }
+
+    /// What the palette offers for `query`: every menu command that can be done now whose menu and name hold
+    /// the letters, those with the text itself in the name first.
+    pub fn palette_items(&self, query: &str) -> Vec<PaletteItem> {
+        let q = query.trim().to_lowercase();
+        let mut all: Vec<(bool, PaletteItem)> = Vec::new();
+        for m in &MENUS {
+            for it in m.items {
+                let Some(a) = it.action else { continue };
+                if a == Action::Palette || !self.enabled(a) {
+                    continue;
+                }
+                let full = format!("{} {}", m.title, it.label);
+                if q.is_empty() || subsequence(&full, &q) {
+                    all.push((!q.is_empty() && it.label.to_lowercase().contains(&q), PaletteItem { menu: m.title, label: it.label, key: it.key, action: a }));
+                }
+            }
+        }
+        // stable: a name with the text in it comes before one that only has its letters
+        all.sort_by_key(|(contains, _)| !*contains);
+        all.into_iter().map(|(_, i)| i).collect()
     }
 
     fn start_dir(&self) -> PathBuf {
@@ -897,10 +1001,23 @@ impl App {
             Action::LowerMemory => self.set_lower(Lower::Memory),
             Action::LowerScreen => self.set_lower(Lower::Screen),
             Action::LowerCsrs => self.set_lower(Lower::Csrs),
+            Action::LowerBreaks => self.set_lower(Lower::Breaks),
+            Action::RunToCursor => {
+                // the row last clicked in the listing; failing that, the row at the top of it
+                let at = self.dis_cursor.or_else(|| self.snap.as_ref().and_then(|s| s.dis.iter().find(|r| !r.label && r.addr != s.pc).map(|r| r.addr)));
+                match at {
+                    Some(a) => {
+                        self.send(Cmd::RunTo(a));
+                        self.say(format!("running to {}", self.symbols.describe(a)));
+                    }
+                    None => self.fail("click an instruction in the disassembly first"),
+                }
+            }
             Action::FollowPc => {
                 self.dis_anchor = None;
                 self.dis_shift = 0;
             }
+            Action::Palette => self.modal = Modal::Palette(Palette::default()),
             Action::Keys => self.modal = Modal::Message(help_message()),
             Action::About => self.modal = Modal::Message(about_message()),
         }
@@ -1128,6 +1245,7 @@ impl App {
             KeyCode::F(10) => return self.open_menu(0),
             KeyCode::F(2) => return self.cycle_focus(),
             KeyCode::Char('z') if alt => return self.do_action(Action::ZoomPane),
+            KeyCode::Char('p') if alt => return self.do_action(Action::Palette),
             KeyCode::Char(c) if alt => {
                 if let Some(i) = MENUS.iter().position(|m| m.hot == c.to_ascii_lowercase()) {
                     return self.open_menu(i);
@@ -1152,6 +1270,7 @@ impl App {
                 let bytes = key_bytes_for(&k, self.console.app_cursor());
                 if !bytes.is_empty() {
                     self.console_scroll = 0;
+                    self.selection = None;
                     if let Some(b) = &self.backend {
                         b.key(&bytes);
                     }
@@ -1175,6 +1294,10 @@ impl App {
                 input::insert_str(&mut p.name, &mut p.cursor, &text);
             }
             Modal::Settings(d) => d.paste(&text),
+            Modal::Palette(p) => {
+                input::insert_str(&mut p.text, &mut p.cursor, &text);
+                p.sel = 0;
+            }
             Modal::Message(_) | Modal::Confirm(_) => {}
             Modal::None => {
                 if self.focus == Focus::Console && self.menu.is_none() {
@@ -1197,6 +1320,7 @@ impl App {
                 lines: vec!["The machine is still going; its state is lost on quit.".into(), "Ctrl-Q quits without asking.".into()],
                 yes: "Quit",
                 kind: ConfirmKind::Quit,
+                yes_focused: true,
             });
         } else {
             self.quit = true;
@@ -1227,11 +1351,13 @@ impl App {
             KeyCode::Char('r') => self.do_action(Action::Reset),
             KeyCode::Char('b') => self.do_action(Action::ToggleBreakpoint),
             KeyCode::Char('g') => self.do_action(Action::GotoAddress),
+            KeyCode::Char('u') => self.do_action(Action::RunToCursor),
             KeyCode::Char('f') => {
                 self.lower = match self.lower {
                     Lower::Memory => Lower::Screen,
                     Lower::Screen => Lower::Csrs,
-                    Lower::Csrs => Lower::Memory,
+                    Lower::Csrs => Lower::Breaks,
+                    Lower::Breaks => Lower::Memory,
                 }
             }
             KeyCode::Char('.') => self.do_action(Action::FollowPc),
@@ -1314,10 +1440,14 @@ impl App {
                 }
             }
             KeyCode::Char(c) => {
-                // the first letter of an item picks it
+                // the underlined letter of an item picks it
                 let c = c.to_ascii_lowercase();
-                let hit = MENUS[m.menu].items.iter().find(|it| it.action.is_some_and(|a| self.enabled(a)) && it.label.to_ascii_lowercase().starts_with(c));
-                if let Some(a) = hit.and_then(|it| it.action) {
+                let def = &MENUS[m.menu];
+                let pick = def.items.iter().zip(mnemonics(def)).find_map(|(it, mn)| {
+                    let letter = it.label.chars().nth(mn?)?.to_ascii_lowercase();
+                    (letter == c && it.action.is_some_and(|a| self.enabled(a))).then_some(it.action)
+                });
+                if let Some(Some(a)) = pick {
                     self.do_action(a);
                 }
             }
@@ -1345,7 +1475,36 @@ impl App {
                 }
                 self.modal = Modal::Message(m);
             }
-            Modal::Confirm(c) => match k.code {
+            Modal::Palette(mut p) => {
+                let n = self.palette_items(&p.text).len();
+                let page = p.rows.max(2) - 1;
+                match k.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => {
+                        if let Some(it) = self.palette_items(&p.text).get(p.sel) {
+                            self.do_action(it.action);
+                        }
+                        return;
+                    }
+                    KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+                    KeyCode::Down => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
+                    KeyCode::PageUp => p.sel = p.sel.saturating_sub(page),
+                    KeyCode::PageDown => p.sel = (p.sel + page).min(n.saturating_sub(1)),
+                    _ => {
+                        if input::edit(&mut p.text, &mut p.cursor, &k) {
+                            p.sel = 0;
+                            p.scroll = 0;
+                        }
+                    }
+                }
+                self.modal = Modal::Palette(p);
+            }
+            Modal::Confirm(mut c) => match k.code {
+                KeyCode::Enter if !c.yes_focused => {}
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    c.yes_focused = !c.yes_focused;
+                    self.modal = Modal::Confirm(c);
+                }
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.confirmed(c.kind),
                 // the key that asked is also a yes: `q` twice quits
                 KeyCode::Char('q') if c.kind == ConfirmKind::Quit => self.confirmed(c.kind),
@@ -1367,6 +1526,22 @@ impl App {
                     self.modal = Modal::Prompt(p);
                 }
             },
+            Modal::Settings(mut d) if d.button.is_some() => {
+                // a button has the keyboard: Enter or Space presses it, Tab and the arrows go on
+                match k.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if d.button == Some(0) {
+                            return self.apply_settings(d);
+                        }
+                        return;
+                    }
+                    KeyCode::Tab | KeyCode::Down | KeyCode::Right => d.move_sel(1),
+                    KeyCode::BackTab | KeyCode::Up | KeyCode::Left => d.move_sel(-1),
+                    _ => {}
+                }
+                self.modal = Modal::Settings(d);
+            }
             Modal::Settings(mut d) => {
                 let f = d.field();
                 match k.code {
@@ -1400,6 +1575,79 @@ impl App {
         if let Err(e) = self.load_program(Path::new(&path), None) {
             self.fail(e);
         }
+    }
+
+    // ---- selecting console text
+
+    /// The selection's ends in reading order.
+    pub fn selection_ends(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = self.selection?;
+        Some(if a <= b { (a, b) } else { (b, a) })
+    }
+
+    /// Is the console cell at (`row`, `col`) selected?
+    pub fn is_selected(&self, row: usize, col: usize) -> bool {
+        self.selection_ends().is_some_and(|(a, b)| (row, col) >= a && (row, col) <= b)
+    }
+
+    /// The selected text, one line per row, without the blanks at the ends of rows.
+    pub fn selection_text(&self) -> String {
+        let Some((a, b)) = self.selection_ends() else { return String::new() };
+        let (w, h) = (self.console_inner.width as usize, self.console_inner.height as usize);
+        let (rows, _) = self.console.view(h, self.console_scroll);
+        let mut out = Vec::new();
+        for r in a.0..=b.0 {
+            let Some(line) = rows.get(r) else { break };
+            let from = if r == a.0 { a.1 } else { 0 };
+            let to = if r == b.0 { b.1 } else { usize::MAX };
+            let text: String = line.cells.iter().take(w).enumerate().filter(|(x, _)| *x >= from && *x <= to).map(|(_, c)| c.ch).collect();
+            out.push(text.trim_end().to_string());
+        }
+        out.join("\n")
+    }
+
+    /// The console cell under a screen position, if it is over the console's text.
+    fn console_cell(&self, col: u16, row: u16, clamp: bool) -> Option<(usize, usize)> {
+        let r = self.console_inner;
+        if r.width == 0 || r.height == 0 {
+            return None;
+        }
+        let inside = r.contains(Position { x: col, y: row });
+        if !inside && !clamp {
+            return None;
+        }
+        let c = col.clamp(r.x, r.right() - 1) - r.x;
+        let y = row.clamp(r.y, r.bottom() - 1) - r.y;
+        Some((y as usize, c as usize))
+    }
+
+    /// Put the selection on the host's clipboard.
+    fn copy_selection(&mut self) {
+        let text = self.selection_text();
+        if !text.is_empty() {
+            self.say(format!("copied {} characters (if your terminal allows it)", text.chars().count()));
+            self.clipboard = Some(text);
+        }
+    }
+
+    /// Select the word (or run of spaces) at a cell, and copy it.
+    fn select_word(&mut self, (row, col): (usize, usize)) {
+        let (w, h) = (self.console_inner.width as usize, self.console_inner.height as usize);
+        let (rows, _) = self.console.view(h, self.console_scroll);
+        let Some(line) = rows.get(row) else { return };
+        let cells: Vec<char> = line.cells.iter().take(w).map(|c| c.ch).collect();
+        let Some(&at) = cells.get(col) else { return };
+        let class = |c: char| c.is_whitespace();
+        let mut a = col;
+        while a > 0 && class(cells[a - 1]) == class(at) {
+            a -= 1;
+        }
+        let mut b = col;
+        while b + 1 < cells.len() && class(cells[b + 1]) == class(at) {
+            b += 1;
+        }
+        self.selection = Some(((row, a), (row, b)));
+        self.copy_selection();
     }
 
     fn confirmed(&mut self, kind: ConfirmKind) {
@@ -1447,6 +1695,27 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => self.click(m, hit),
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.split_drag {
+                    let a = self.split_area;
+                    if a.height > 4 {
+                        let pct = (m.row.saturating_sub(a.y) as u32 + 1) * 100 / a.height as u32;
+                        self.split = Some(pct.clamp(15, 85) as u16);
+                    }
+                    return;
+                }
+                if let Some(anchor) = self.sel_anchor {
+                    if let Some(at) = self.console_cell(m.column, m.row, true) {
+                        self.selection = (at != anchor).then_some((anchor, at));
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.split_drag = false;
+                if self.sel_anchor.take().is_some() && self.selection.is_some() {
+                    self.copy_selection();
+                }
+            }
             MouseEventKind::ScrollUp => self.wheel(-1, hit),
             MouseEventKind::ScrollDown => self.wheel(1, hit),
             _ => {}
@@ -1462,11 +1731,19 @@ impl App {
             m.scroll_by(3 * dir);
             return;
         }
+        if let Modal::Palette(p) = &self.modal {
+            let n = self.palette_items(&p.text).len();
+            if let Modal::Palette(p) = &mut self.modal {
+                p.sel = (p.sel as i64 + 3 * dir).clamp(0, n.saturating_sub(1) as i64) as usize;
+            }
+            return;
+        }
         if !matches!(self.modal, Modal::None) || self.menu.is_some() {
             return;
         }
         match hit {
             Some(Hit::Pane(Focus::Console)) => {
+                self.selection = None;
                 self.console_scroll = if dir < 0 { self.console_scroll + 3 } else { self.console_scroll.saturating_sub(3) };
             }
             Some(Hit::Pane(Focus::Memory)) | Some(Hit::LowerPane) if self.lower == Lower::Memory => self.scroll_memory(3 * dir),
@@ -1497,11 +1774,22 @@ impl App {
             }
             return;
         }
+        self.selection = None;
         match hit {
             Some(Hit::MenuTitle(i)) => self.open_menu(i),
             Some(Hit::Pane(f)) => {
                 if self.layout == Layout::Debugger {
                     self.focus = f;
+                }
+                // pressing in the console starts a selection; twice quickly takes a word
+                if f == Focus::Console && self.layout != Layout::Screen {
+                    if let Some(at) = self.console_cell(m.column, m.row, false) {
+                        if double {
+                            self.select_word(at);
+                        } else {
+                            self.sel_anchor = Some(at);
+                        }
+                    }
                 }
             }
             Some(Hit::DisGutter(addr)) => {
@@ -1509,6 +1797,24 @@ impl App {
                 let on = self.snap.as_ref().is_some_and(|s| !s.breakpoints.contains(&addr));
                 self.send(Cmd::Break(addr, on));
             }
+            Some(Hit::DisRow(addr)) => {
+                self.focus = Focus::Disasm;
+                self.dis_cursor = Some(addr);
+            }
+            Some(Hit::Splitter) => {
+                if double {
+                    self.split = None;
+                } else {
+                    self.split_drag = true;
+                }
+            }
+            Some(Hit::BreakRow(addr)) => {
+                self.focus = Focus::Disasm;
+                self.dis_anchor = Some(addr);
+                self.dis_shift = 0;
+                self.dis_cursor = Some(addr);
+            }
+            Some(Hit::BreakDel(addr)) => self.send(Cmd::Break(addr, false)),
             Some(Hit::OpenProgramButton) => self.do_action(Action::OpenProgram),
             Some(Hit::BootButton) => self.do_action(Action::BootKernel),
             Some(Hit::Recent(i)) => self.open_recent(i),
@@ -1524,6 +1830,14 @@ impl App {
                     self.modal = Modal::Message(m);
                 }
             }
+            Modal::Palette(p) => match hit {
+                Some(Hit::PaletteRow(i)) => {
+                    if let Some(it) = self.palette_items(&p.text).get(i) {
+                        self.do_action(it.action);
+                    }
+                }
+                _ => self.modal = Modal::Palette(p),
+            },
             Modal::Confirm(c) => match hit {
                 Some(Hit::ConfirmYes) => self.confirmed(c.kind),
                 Some(Hit::ConfirmNo) => {}
@@ -1593,6 +1907,9 @@ pub fn help_message() -> Message {
             l("  F3 open program   F4 attach disk   F2 next pane   F1 this help"),
             l("  F5 run   F6 pause   F7 step   F8 step 10   F9 reset"),
             l("  Alt-Z zoom the focused pane to the whole screen (again to undo)"),
+            l("  Alt-P command palette: type a few letters of any menu command"),
+            l("  Drag the border under the console to resize it (double-click resets)"),
+            l("  Drag over console text to select and copy it; double-click a word"),
             l(""),
             l("Console pane (the guest's keyboard)"),
             l("  every key goes to the program, so Ctrl-C reaches it too."),
@@ -1601,7 +1918,8 @@ pub fn help_message() -> Message {
             l("Disassembly and memory panes (click one, or F2)"),
             l("  s step   S step 10   c continue   p pause   r reset"),
             l("  b toggle breakpoint at pc   g go to address   . follow pc"),
-            l("  f cycle the lower pane (memory, display, CSRs)   z zoom"),
+            l("  f cycle the lower pane (memory, display, CSRs, breakpoints)   z zoom"),
+            l("  u run to the instruction last clicked in the listing"),
             l("  arrows, PgUp, PgDn, mouse wheel scroll   Tab next pane"),
             l("  q quit (asks first while the machine is going)"),
             l("  click an address in the disassembly to set a breakpoint"),

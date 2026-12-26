@@ -8,6 +8,7 @@ use common::*;
 use pebble::platform::{DEV_BASE, KBD_DATA, KBD_STATUS, RAM_BASE, UART_BASE};
 use pebble::tui::app::{base64, key_bytes, Action, Focus, Hit, Modal, MENUS};
 use pebble::tui::console::Console;
+use pebble::tui::machine::RunState;
 use pebble::tui::picker::{Outcome, Picker, Purpose};
 use pebble::tui::settings::Settings;
 use pebble::tui::{ui, App, Launch};
@@ -939,7 +940,8 @@ fn the_real_program_takes_and_gives_back_the_terminal() {
     for (what, seq) in [("alternate screen", "\x1b[?1049h"), ("mouse capture", "\x1b[?1000h"), ("mouse released", "\x1b[?1000l"), ("screen given back", "\x1b[?1049l")] {
         assert!(out.contains(seq), "{what}: {out:?}");
     }
-    assert!(out.contains("Open program..."), "the click opened the File menu");
+    // (the letter that picks an item is underlined, so a style change comes after the first letter)
+    assert!(out.contains("pen program..."), "the click opened the File menu");
     assert!(out.contains('z'), "the key reached the program and was echoed");
 }
 
@@ -1560,7 +1562,6 @@ fn a_long_help_scrolls_on_a_short_screen() {
 
 #[test]
 fn messages_stay_through_keys_fade_on_their_own_and_errors_are_red() {
-    use ratatui::style::Color;
     let dir = tmp("msg");
     let mut app = empty_app(&dir);
     app.say("something happened");
@@ -1833,4 +1834,241 @@ fn the_display_is_shown_smaller_or_larger_to_fit_and_says_by_how_much() {
         app.snap.as_mut().unwrap().fb = Some(frame(640, 480));
         lines_at(&mut app, w, h);
     }
+}
+
+// ------------------------------------------------------------------ power: palette, buttons, selection, splitter, breakpoints
+
+#[test]
+fn each_menu_item_has_its_own_letter_and_that_letter_picks_it() {
+    use pebble::tui::app::mnemonics;
+    for m in &MENUS {
+        let marks = mnemonics(m);
+        let letters: Vec<char> = m.items.iter().zip(&marks).filter_map(|(it, mn)| Some(it.label.chars().nth((*mn)?)?.to_ascii_lowercase())).collect();
+        for (i, c) in letters.iter().enumerate() {
+            assert!(!letters[..i].contains(c), "{}: two items use '{c}'", m.title);
+        }
+        let with_action = m.items.iter().filter(|i| i.action.is_some()).count();
+        assert_eq!(letters.len(), with_action, "{}: every item can be picked", m.title);
+    }
+    let dir = tmp("mnemonics");
+    let mut app = empty_app(&dir);
+    // Edit > Clear console: 'c' is Copy's, so Clear is picked with 'l', and it is the 'l' that is underlined
+    let edit = MENUS.iter().position(|m| m.title == "Edit").unwrap();
+    app.console.feed(b"abc");
+    app.on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::ALT));
+    assert_eq!(app.menu.map(|m| m.menu), Some(edit));
+    let buf = buffer(&mut app, 100, 30);
+    let (x, y) = find(&buf, "Clear console").unwrap();
+    assert!(buf[(x + 1, y)].modifier.contains(ratatui::style::Modifier::UNDERLINED), "the letter l is underlined");
+    assert!(!buf[(x, y)].modifier.contains(ratatui::style::Modifier::UNDERLINED));
+    press(&mut app, KeyCode::Char('l'));
+    assert!(app.menu.is_none());
+    assert_eq!(app.console.text(), "");
+}
+
+#[test]
+fn the_command_palette_finds_commands_by_a_few_letters() {
+    let dir = tmp("palette");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT));
+    assert!(matches!(app.modal, Modal::Palette(_)));
+    let s = lines_at(&mut app, 100, 30);
+    assert!(has(&s, "Command palette") && has(&s, "File: Open program"), "{s}");
+    // letters in order, in the menu name or the item
+    typed(&mut app, "mstp");
+    let s = lines_at(&mut app, 100, 30);
+    assert!(has(&s, "Machine: Step") && !has(&s, "File: Open"), "{s}");
+    for c in "mstp".chars() {
+        let _ = c;
+        press(&mut app, KeyCode::Backspace);
+    }
+    typed(&mut app, "zzzz");
+    assert!(has(&lines_at(&mut app, 100, 30), "nothing matches"));
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Backspace);
+    }
+    // Enter runs the chosen command and closes the palette; "step 10" is the second step item
+    typed(&mut app, "step");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::None));
+    wait(&mut app, "ten steps", |a| a.snap.as_ref().is_some_and(|s| s.steps == 10));
+    // a command that cannot be done now is not offered
+    app.do_action(Action::Palette);
+    typed(&mut app, "pause");
+    assert!(!has(&lines_at(&mut app, 100, 30), "Machine: Pause"));
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(app.modal, Modal::None));
+    // a click on a row runs it
+    app.do_action(Action::Palette);
+    typed(&mut app, "reset");
+    lines_at(&mut app, 100, 30);
+    click_hit(&mut app, Hit::PaletteRow(0));
+    assert!(matches!(app.modal, Modal::None));
+    wait(&mut app, "the reset", |a| a.snap.as_ref().is_some_and(|s| s.steps == 0));
+}
+
+#[test]
+fn the_buttons_of_a_dialog_can_be_reached_and_pressed_from_the_keyboard() {
+    let dir = tmp("buttons");
+    let mut app = empty_app(&dir);
+    app.do_action(Action::Settings);
+    let n = pebble::tui::settings::FIELDS.len();
+    // Tab through every field in use, then OK, then Cancel, then round to the first field
+    for _ in 0..n {
+        if matches!(&app.modal, Modal::Settings(d) if d.button.is_some()) {
+            break;
+        }
+        press(&mut app, KeyCode::Tab);
+    }
+    assert!(matches!(&app.modal, Modal::Settings(d) if d.button == Some(0)), "OK has the keyboard");
+    let hint = lines_at(&mut app, 100, 40).lines().last().unwrap().to_string();
+    assert!(has(&hint, "Press"), "{hint:?}");
+    press(&mut app, KeyCode::Tab);
+    assert!(matches!(&app.modal, Modal::Settings(d) if d.button == Some(1)), "Cancel");
+    // typing in a field changes it; Enter on Cancel throws that away
+    press(&mut app, KeyCode::Tab);
+    assert!(matches!(&app.modal, Modal::Settings(d) if d.button.is_none() && d.sel == 0), "round to the first field");
+    press(&mut app, KeyCode::BackTab);
+    assert!(matches!(&app.modal, Modal::Settings(d) if d.button == Some(1)), "back from the first field is Cancel");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::None) && app.settings.theme == "auto");
+    // Enter on OK applies
+    app.do_action(Action::Settings);
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::BackTab);
+    assert!(matches!(&app.modal, Modal::Settings(d) if d.button == Some(0)));
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::None));
+    // the quit question: Enter keeps agreeing, but Tab moves it to Cancel
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    press(&mut app, KeyCode::F(2)); // q goes to the program while the console has the keyboard
+    typed(&mut app, "q");
+    assert!(matches!(app.modal, Modal::Confirm(_)));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.quit && matches!(app.modal, Modal::None), "Enter on Cancel cancels, it does not quit");
+    typed(&mut app, "q");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.quit, "Tab twice is back on the button that agrees");
+}
+
+#[test]
+fn text_dragged_over_in_the_console_is_selected_and_copied() {
+    let dir = tmp("select");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    app.console.feed(b"hello world\r\nsecond line\r\n");
+    lines_at(&mut app, 120, 40);
+    let r = app.console_inner;
+    assert!(r.width > 20, "{r:?}");
+    let rows = app.console.view(r.height as usize, 0).0.len();
+    let _ = rows;
+    // find the row holding "hello world" in the view
+    let (view, _) = app.console.view(r.height as usize, 0);
+    let first = view.iter().position(|l| l.cells.iter().map(|c| c.ch).collect::<String>().starts_with("hello world")).expect("hello in the view");
+    let (y0, x0) = (r.y + first as u16, r.x);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x0 + 6, y0);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x0 + 3, y0 + 1);
+    // ends are put in reading order whichever way the drag went
+    assert_eq!(app.selection_ends(), Some(((first, 6), (first + 1, 3))));
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x0 + 3, y0 + 1);
+    assert_eq!(app.selection_text(), "world\nseco");
+    assert_eq!(app.clipboard.as_deref(), Some("world\nseco"));
+    // dragged the other way it is the same
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x0 + 3, y0 + 1);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x0 + 6, y0);
+    assert_eq!(app.selection_text(), "world\nseco");
+    // it is drawn, and a click or a key clears it
+    let buf = buffer(&mut app, 120, 40);
+    assert!(buf[(x0 + 7, y0)].modifier.contains(ratatui::style::Modifier::REVERSED));
+    assert!(!buf[(x0, y0)].modifier.contains(ratatui::style::Modifier::REVERSED));
+    click_at(&mut app, x0 + 1, y0);
+    assert!(app.selection.is_none());
+    // a double click takes a word
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x0 + 7, y0);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), x0 + 7, y0);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x0 + 7, y0);
+    assert_eq!(app.selection_text(), "world");
+    // a drag that starts outside the console selects nothing
+    app.clipboard = None;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 1, 0);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x0 + 5, y0 + 1);
+    assert!(app.selection.is_none());
+}
+
+#[test]
+fn the_border_between_console_and_listing_can_be_dragged() {
+    let dir = tmp("splitter");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    lines_at(&mut app, 120, 40);
+    let console_h = |app: &App| app.console_inner.height;
+    let before = console_h(&app);
+    let (bar, _) = *app.hits.iter().rev().find(|(_, h)| *h == Hit::Splitter).expect("a handle");
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), bar.x + 5, bar.y);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), bar.x + 5, bar.y + 8);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), bar.x + 5, bar.y + 8);
+    lines_at(&mut app, 120, 40);
+    assert!(console_h(&app) > before + 4, "{} -> {}", before, console_h(&app));
+    assert!(app.split.is_some());
+    // a drag can't squeeze a pane away
+    let (bar, _) = *app.hits.iter().rev().find(|(_, h)| *h == Hit::Splitter).unwrap();
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), bar.x, bar.y);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), bar.x, 0);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), bar.x, 0);
+    lines_at(&mut app, 120, 40);
+    assert!(console_h(&app) >= 4 && app.split.unwrap() >= 15);
+    // a drag in the rest of the window does not move it
+    let keep = app.split;
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 5, 20);
+    assert_eq!(app.split, keep);
+    // a double click puts it back
+    lines_at(&mut app, 120, 40);
+    let (bar, _) = *app.hits.iter().rev().find(|(_, h)| *h == Hit::Splitter).unwrap();
+    click_at(&mut app, bar.x, bar.y);
+    click_at(&mut app, bar.x, bar.y);
+    assert!(app.split.is_none());
+}
+
+#[test]
+fn breakpoints_are_listed_and_run_to_cursor_stops_where_asked() {
+    let dir = tmp("breaks");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    // two breakpoints from the gutter, shown in the list pane
+    let s = lines_at(&mut app, 120, 40);
+    assert!(has(&s, "Memory @"), "{s}");
+    let rows: Vec<u64> = app.snap.as_ref().unwrap().dis.iter().filter(|r| !r.label).map(|r| r.addr).collect();
+    click_hit(&mut app, Hit::DisGutter(rows[3]));
+    wait(&mut app, "a breakpoint", |a| a.snap.as_ref().is_some_and(|s| s.breakpoints.len() == 1));
+    lines_at(&mut app, 120, 40);
+    click_hit(&mut app, Hit::DisGutter(rows[5]));
+    wait(&mut app, "two breakpoints", |a| a.snap.as_ref().is_some_and(|s| s.breakpoints.len() == 2));
+    app.do_action(Action::LowerBreaks);
+    let s = lines_at(&mut app, 120, 40);
+    assert!(has(&s, "Breakpoints (2)") && has(&s, &format!("× {:08x}", rows[3])) && has(&s, &format!("× {:08x}", rows[5])), "{s}");
+    // a click on one shows it in the listing; its × removes it
+    click_hit(&mut app, Hit::BreakRow(rows[5]));
+    assert_eq!(app.dis_anchor, Some(rows[5]));
+    click_hit(&mut app, Hit::BreakDel(rows[3]));
+    wait(&mut app, "one breakpoint", |a| a.snap.as_ref().is_some_and(|s| s.breakpoints == vec![rows[5]]));
+    // run to cursor: click an instruction, press u, and the machine stops there (before the breakpoint further on)
+    app.do_action(Action::FollowPc);
+    wait(&mut app, "the listing back at the pc", |a| a.snap.as_ref().is_some_and(|s| s.dis.iter().any(|r| r.addr == rows[2])));
+    lines_at(&mut app, 120, 40);
+    click_hit(&mut app, Hit::DisRow(rows[2]));
+    assert_eq!(app.dis_cursor, Some(rows[2]));
+    assert!(has(&lines_at(&mut app, 120, 40), "Breakpoints (1)"));
+    press(&mut app, KeyCode::Char('u'));
+    wait(&mut app, "the stop", |a| a.snap.as_ref().is_some_and(|s| s.state == RunState::Paused && s.pc == rows[2]));
+    assert!(app.snap.as_ref().unwrap().why.starts_with("reached"), "{}", app.snap.as_ref().unwrap().why);
+    // it was a one-off: continuing runs to the breakpoint, not back to the same place
+    press(&mut app, KeyCode::Char('c'));
+    wait(&mut app, "the breakpoint", |a| a.snap.as_ref().is_some_and(|s| s.state == RunState::Paused && s.pc == rows[5]));
+    assert!(app.snap.as_ref().unwrap().why.starts_with("breakpoint"));
 }

@@ -417,12 +417,14 @@ pub struct SettingsDlg {
     pub sel: usize,
     /// The text cursor in the selected field (a character index; past the end means the end).
     pub cursor: usize,
+    /// A button has the keyboard instead of a field: 0 is OK, 1 is Cancel.
+    pub button: Option<u8>,
     pub error: String,
 }
 
 impl SettingsDlg {
     pub fn new(s: Settings) -> SettingsDlg {
-        SettingsDlg { s, sel: 0, cursor: 0, error: String::new() }
+        SettingsDlg { s, sel: 0, cursor: 0, button: None, error: String::new() }
     }
 
     pub fn field(&self) -> Field {
@@ -493,6 +495,7 @@ impl SettingsDlg {
 
     /// Select field `i`, with the cursor at the end of its text.
     pub fn select(&mut self, i: usize) {
+        self.button = None;
         self.sel = i.min(FIELDS.len() - 1);
         self.cursor_to_end();
     }
@@ -502,17 +505,34 @@ impl SettingsDlg {
     }
 
     /// Move to the next (or previous) field in use; the ones that cannot be used now are passed over.
+    /// Past the last field the keyboard goes to the OK and Cancel buttons, and from them round to the first.
     pub fn move_sel(&mut self, delta: i32) {
         let n = FIELDS.len() as i32;
         let step = if delta < 0 { -1 } else { 1 };
-        let mut i = self.sel as i32;
-        for _ in 0..n {
-            i = (i + step).rem_euclid(n);
-            if FIELDS[i as usize].enabled(&self.s) {
-                break;
+        let in_use = |i: i32| FIELDS[i as usize].enabled(&self.s);
+        match (self.button, step) {
+            (Some(0), 1) => self.button = Some(1),
+            (Some(1), -1) => self.button = Some(0),
+            (Some(_), 1) => {
+                let first = (0..n).find(|&i| in_use(i)).unwrap_or(0);
+                self.select(first as usize);
+            }
+            (Some(_), _) => {
+                let last = (0..n).rev().find(|&i| in_use(i)).unwrap_or(0);
+                self.select(last as usize);
+            }
+            (None, _) => {
+                let mut i = self.sel as i32 + step;
+                while (0..n).contains(&i) && !in_use(i) {
+                    i += step;
+                }
+                if (0..n).contains(&i) {
+                    self.select(i as usize);
+                } else {
+                    self.button = Some(if step > 0 { 0 } else { 1 });
+                }
             }
         }
-        self.select(i as usize);
     }
 
     /// An editing key for the selected text field (false if it is not one, or the field is no text).

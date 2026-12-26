@@ -220,6 +220,8 @@ pub enum Cmd {
     Reset,
     Break(u64, bool),
     ClearBreaks,
+    /// Run until the program counter reaches this address (one-off; also stops at any breakpoint).
+    RunTo(u64),
     View(ViewReq),
     Disk(Option<DiskSpec>),
 }
@@ -324,6 +326,8 @@ struct Machine {
     cfg: MachineConfig,
     symbols: Arc<Symbols>,
     breakpoints: BTreeSet<u64>,
+    /// A one-off stop for "run to cursor".
+    run_to: Option<u64>,
     state: RunState,
     why: String,
     trap: String,
@@ -376,6 +380,7 @@ impl Machine {
             cfg: cfg.clone(),
             symbols: Arc::new(Symbols::new(symbols)),
             breakpoints: BTreeSet::new(),
+            run_to: None,
             state,
             why: String::new(),
             trap: String::new(),
@@ -694,13 +699,23 @@ impl Machine {
                         }
                     }
                     Cmd::ClearBreaks => self.breakpoints.clear(),
+                    Cmd::RunTo(a) => {
+                        if !self.finished() {
+                            self.run_to = Some(a);
+                            self.state = RunState::Running;
+                            self.why.clear();
+                            skip_break = true;
+                        }
+                    }
                     Cmd::Pause => {
+                        self.run_to = None;
                         if self.state == RunState::Running {
                             self.state = RunState::Paused;
                             self.why = "paused".into();
                         }
                     }
                     Cmd::Run => {
+                        self.run_to = None;
                         if !self.finished() {
                             self.state = RunState::Running;
                             self.why.clear();
@@ -763,6 +778,12 @@ impl Machine {
                         if !skip_break && self.breakpoints.contains(&self.cpu.pc) {
                             self.state = RunState::Paused;
                             self.why = format!("breakpoint at {}", self.describe(self.cpu.pc));
+                            break 'slice;
+                        }
+                        if !skip_break && self.run_to == Some(self.cpu.pc) {
+                            self.run_to = None;
+                            self.state = RunState::Paused;
+                            self.why = format!("reached {}", self.describe(self.cpu.pc));
                             break 'slice;
                         }
                         skip_break = false;

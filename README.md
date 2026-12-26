@@ -184,6 +184,12 @@ or the keyboard.
   focused pane to the whole screen. In a window under 84 columns the registers and the lower pane have no room: zoom
   to them with F2 and Alt-Z. Text fields (settings, file name, address) edit at a cursor: arrows, Home, End, Delete,
   Ctrl-W, Ctrl-U, Ctrl-K, and Ctrl-Left/Right by word. Status messages fade after a few seconds; errors are red.
+- **Power**: Alt-P opens a command palette (type `mstp` for Machine > Step; it lists only what can be done now).
+  Menus underline the letter that picks an item. In dialogs Tab goes on to the OK and Cancel buttons, and Enter
+  presses the one that is lit. Drag over console text to select it (it is copied through the terminal, OSC 52);
+  double-click takes a word. Drag the border under the console to resize it, double-click it to reset. Click an
+  instruction in the disassembly and press `u` (Machine > Run to cursor) to run to it; View > Breakpoint list shows
+  every breakpoint (click one to see it, click its × to remove it). Step counts above 10,000 are shortened (`1.2M`).
 - **Looks**: the pane that has the keyboard has a heavy border as well as a colour. The disassembly colours mnemonics,
   registers, numbers and branch targets; memory and registers dim zeros and mark what the last step changed. A frame on
   the display is averaged down to fit the pane (or enlarged by whole times when it is small), and the title says by how

@@ -2,7 +2,7 @@
 //! hits is always what is on the screen.
 
 use super::console;
-use super::app::{prv_name, App, Confirm, Focus, Hit, Layout as Lay, Lower, Message, Modal, Prompt, MENUS};
+use super::app::{mnemonics, prv_name, App, Confirm, Palette, PaletteItem, Focus, Hit, Layout as Lay, Lower, Message, Modal, Prompt, MENUS};
 use super::input;
 use super::machine::{Fb, RunState};
 use super::picker::Picker;
@@ -19,6 +19,16 @@ type Hits = Vec<(Rect, Hit)>;
 const REV: Style = Style::new().add_modifier(Modifier::REVERSED);
 
 /// `s` cut to `w` characters, with `…` where it was cut.
+/// A count for a narrow place: `1234` stays, `1234567` is `1.2M`.
+pub fn human(n: u64) -> String {
+    match n {
+        0..=9_999 => n.to_string(),
+        10_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
+        1_000_000..=999_999_999 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.1}G", n as f64 / 1e9),
+    }
+}
+
 fn fit(s: &str, w: usize) -> String {
     let n = s.chars().count();
     if n <= w {
@@ -67,6 +77,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let th = app.theme;
     let [bar, main, status, hint] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    app.console_inner = Rect::default();
     let mut title_x = Vec::new();
     draw_menubar(f, app, bar, &mut hits, &mut title_x);
     if app.snap.is_none() {
@@ -105,6 +116,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Modal::Confirm(c) => {
             draw_confirm(f, &th, area, &c, &mut hits);
             Modal::Confirm(c)
+        }
+        Modal::Palette(mut p) => {
+            let items = app.palette_items(&p.text);
+            draw_palette(f, &th, area, &mut p, &items, &mut hits);
+            Modal::Palette(p)
         }
     };
     app.hits = hits;
@@ -147,6 +163,7 @@ fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, title_x: &[u16], hits: &m
     let label_w = def.items.iter().map(|i| i.label.chars().count()).max().unwrap_or(0);
     let key_w = def.items.iter().map(|i| i.key.chars().count()).max().unwrap_or(0);
     let inner_w = (2 + label_w + 2 + key_w + 1) as u16;
+    let marks = mnemonics(def);
     let w = (inner_w + 2).min(area.width);
     let h = (def.items.len() as u16 + 2).min(area.height.saturating_sub(1));
     let x = title_x[ms.menu].min(area.right().saturating_sub(w));
@@ -173,8 +190,20 @@ fn draw_dropdown(f: &mut Frame, app: &App, area: Rect, title_x: &[u16], hits: &m
             th.bar
         };
         let mark = if app.checked(a) { '•' } else { ' ' };
-        let text = format!("{mark} {:<label_w$}  {:>key_w$} ", item.label, item.key);
-        f.render_widget(Paragraph::new(fit(&text, inner.width as usize)).style(style), row);
+        // the letter that picks the item is underlined
+        let cs: Vec<char> = item.label.chars().collect();
+        let at = marks[i].unwrap_or(usize::MAX);
+        let part = |r: std::ops::Range<usize>| cs[r.start.min(cs.len())..r.end.min(cs.len())].iter().collect::<String>();
+        let mut spans = vec![Span::raw(format!("{mark} "))];
+        if at < cs.len() {
+            spans.push(Span::raw(part(0..at)));
+            spans.push(Span::styled(part(at..at + 1), Modifier::UNDERLINED));
+            spans.push(Span::raw(part(at + 1..cs.len())));
+        } else {
+            spans.push(Span::raw(item.label));
+        }
+        spans.push(Span::raw(format!("{}  {:>key_w$} ", " ".repeat(label_w - cs.len()), item.key)));
+        f.render_widget(Paragraph::new(Line::from(spans)).style(style), row);
         if on {
             hits.push((row, Hit::MenuItem(ms.menu, i)));
         }
@@ -210,7 +239,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let right = if snap.state == RunState::Running && app.mips > 0.0 {
         format!("{sound}{name}  {:.1} MIPS ", app.mips)
     } else {
-        format!("{sound}{name}  {} steps ", snap.steps)
+        format!("{sound}{name}  {} steps ", human(snap.steps))
     };
     let rw = (right.chars().count() as u16).min(area.width / 2);
     let left_w = area.width.saturating_sub(rw) as usize;
@@ -245,11 +274,13 @@ fn hints(app: &App) -> (Vec<Chip>, Vec<Chip>) {
     let zoom = if app.zoom { "Unzoom" } else { "Zoom" };
     match &app.modal {
         Modal::Picker(..) => (vec![("Enter", "Open"), ("Tab", "Complete"), ("Alt-Up", "Parent"), ("Alt-H", "Hidden"), ("Esc", "Cancel")], vec![]),
+        Modal::Settings(d) if d.button.is_some() => (vec![("Enter", "Press"), ("Tab", "Next"), ("Esc", "Cancel")], vec![]),
         Modal::Settings(_) => (vec![("Tab", "Next field"), ("Space", "Toggle"), ("F4", "Browse"), ("Enter", "OK"), ("Esc", "Cancel")], vec![]),
         Modal::Prompt(_) => (vec![("Enter", "OK"), ("Esc", "Cancel")], vec![]),
         Modal::Message(m) if m.lines.len() > m.rows => (vec![("Up/Down", "Scroll"), ("PgUp/PgDn", "Page"), ("Esc", "Close")], vec![]),
         Modal::Message(_) => (vec![("Enter", "Close")], vec![]),
-        Modal::Confirm(c) => (vec![("Y", c.yes), ("N", "Cancel")], vec![]),
+        Modal::Confirm(c) => (vec![("Y", c.yes), ("N", "Cancel"), ("Tab", "Switch")], vec![]),
+        Modal::Palette(_) => (vec![("Enter", "Run"), ("Up/Down", "Choose"), ("Esc", "Close")], vec![]),
         Modal::None if app.menu.is_some() => (vec![("Left/Right", "Menu"), ("Up/Down", "Item"), ("Enter", "Pick"), ("Esc", "Close")], vec![]),
         Modal::None if app.snap.is_none() => {
             let mut v = vec![("F3", "Open a program")];
@@ -409,6 +440,7 @@ fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                 Lower::Memory => draw_memory(f, app, area, hits),
                 Lower::Screen => draw_screen(f, app, area, hits, Hit::LowerPane),
                 Lower::Csrs => draw_csrs(f, app, area, hits),
+                Lower::Breaks => draw_breaks(f, app, area, hits),
             },
         }
         return;
@@ -420,10 +452,15 @@ fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         (area, None)
     };
     // a booted kernel talks more than a program: it gets more of the screen
-    let share = if app.booted { 65 } else { 50 };
+    let share = app.split.unwrap_or(if app.booted { 65 } else { 50 }) as u16;
+    app.split_area = left;
     let [console, dis] = Layout::vertical([Constraint::Percentage(share), Constraint::Percentage(100 - share)]).areas(left);
     draw_console(f, app, console, hits);
     draw_disasm(f, app, dis, hits);
+    // the border between them is a handle
+    if console.height > 2 {
+        hits.push((Rect::new(console.x, console.bottom() - 1, console.width, 1), Hit::Splitter));
+    }
     if !wide && dis.width > 24 && dis.height > 2 {
         // say what is not there, and how to see it
         let note = " registers and memory: Alt-Z or a wider window ";
@@ -438,6 +475,7 @@ fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             Lower::Memory => draw_memory(f, app, lower, hits),
             Lower::Screen => draw_screen(f, app, lower, hits, Hit::LowerPane),
             Lower::Csrs => draw_csrs(f, app, lower, hits),
+            Lower::Breaks => draw_breaks(f, app, lower, hits),
         }
     }
 }
@@ -457,6 +495,7 @@ fn draw_console(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         return;
     }
     let (w, h) = (inner.width as usize, inner.height as usize);
+    app.console_inner = inner;
     // the guest's screen is as big as the pane
     app.console.resize(w, h);
     app.console_scroll = app.console_scroll.min(app.console.max_scroll());
@@ -479,6 +518,9 @@ fn draw_console(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                 let mut style = cell_style(cell.attr);
                 if at == Some(x) {
                     style = style.add_modifier(Modifier::REVERSED);
+                }
+                if app.is_selected(i, x) {
+                    style = style.add_modifier(Modifier::REVERSED).add_modifier(Modifier::UNDERLINED);
                 }
                 if style != run_style && !run.is_empty() {
                     spans.push(Span::styled(std::mem::take(&mut run), run_style));
@@ -658,6 +700,7 @@ fn draw_disasm(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             continue;
         }
         let at_pc = r.addr == s.pc;
+        let cursor = app.dis_cursor == Some(r.addr) && !at_pc;
         let bp = s.breakpoints.contains(&r.addr);
         let mut spans = vec![Span::styled(if bp { "●" } else { " " }, th.bp), Span::styled(if at_pc { "▶" } else { " " }, if at_pc { pc_style } else { th.bp })];
         if at_pc {
@@ -667,8 +710,14 @@ fn draw_disasm(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             spans.push(Span::styled(format!("{}  ", r.hex), th.zero));
             spans.extend(dis_spans(&r.text, &th));
         }
-        lines.push(Line::from(spans));
-        hits.push((Rect::new(inner.x, inner.y + i as u16, (2 + aw as u16).min(inner.width), 1), Hit::DisGutter(r.addr)));
+        let mut line = Line::from(spans);
+        if cursor {
+            line = line.style(Style::new().add_modifier(Modifier::REVERSED));
+        }
+        lines.push(line);
+        let gutter = (2 + aw as u16).min(inner.width);
+        hits.push((Rect::new(inner.x + gutter, inner.y + i as u16, inner.width - gutter, 1), Hit::DisRow(r.addr)));
+        hits.push((Rect::new(inner.x, inner.y + i as u16, gutter, 1), Hit::DisGutter(r.addr)));
     }
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -717,6 +766,33 @@ fn draw_memory(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The breakpoints, in address order: click one to see it in the listing, click its × to remove it.
+fn draw_breaks(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
+    let th = app.theme;
+    hits.push((area, Hit::LowerPane));
+    let n = app.snap.as_ref().map_or(0, |s| s.breakpoints.len());
+    let block = pane(&th, format!(" Breakpoints ({n}) "), app.focus == Focus::Memory);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let Some(s) = &app.snap else { return };
+    if s.breakpoints.is_empty() {
+        f.render_widget(Paragraph::new(" none: b sets one at the pc, a click on an address in the listing sets one there").style(th.dim).wrap(Wrap { trim: false }), inner);
+        return;
+    }
+    let mut bps = s.breakpoints.clone();
+    bps.sort_unstable();
+    let aw = if bps.iter().any(|&a| a > u32::MAX as u64) { 16 } else { 8 };
+    for (i, &a) in bps.iter().take(inner.height as usize).enumerate() {
+        let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+        let text = format!(" × {a:0aw$x}  {}", app.symbols.describe(a));
+        let style = if a == s.pc { th.pc } else { Style::new() };
+        f.render_widget(Paragraph::new(fit(&text, inner.width as usize)).style(style), row);
+        let del_w = 3.min(inner.width);
+        hits.push((Rect::new(inner.x + del_w, row.y, inner.width - del_w, 1), Hit::BreakRow(a)));
+        hits.push((Rect::new(inner.x, row.y, del_w, 1), Hit::BreakDel(a)));
+    }
 }
 
 fn draw_csrs(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
@@ -999,8 +1075,10 @@ fn draw_settings(f: &mut Frame, th: &Theme, area: Rect, d: &SettingsDlg, hits: &
     } else if iw > 40 {
         f.render_widget(Paragraph::new("↻ restarts the machine").style(th.dim), Rect::new(inner.x, by, 24, 1));
     }
-    button(f, th, hits, Rect::new(inner.right().saturating_sub(10), by, 10, 1), "Cancel", Hit::SetCancel, false);
-    button(f, th, hits, Rect::new(inner.right().saturating_sub(10 + 1 + 6), by, 6, 1), "OK", Hit::SetOk, true);
+    // the button with the keyboard is lit; with a field selected, OK is the one Enter presses
+    let lit = d.button.unwrap_or(0);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(10), by, 10, 1), "Cancel", Hit::SetCancel, lit == 1);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(10 + 1 + 6), by, 6, 1), "OK", Hit::SetOk, lit == 0);
 }
 
 fn draw_prompt(f: &mut Frame, th: &Theme, area: Rect, p: &Prompt, hits: &mut Hits) {
@@ -1036,6 +1114,41 @@ fn draw_message(f: &mut Frame, th: &Theme, area: Rect, m: &mut Message, hits: &m
     button(f, th, hits, Rect::new(inner.right().saturating_sub(6), by, 6, 1), "OK", Hit::MsgOk, true);
 }
 
+fn draw_palette(f: &mut Frame, th: &Theme, area: Rect, p: &mut Palette, items: &[PaletteItem], hits: &mut Hits) {
+    let w = area.width.saturating_sub(4).clamp(30, 64);
+    let h = 14u16.min(area.height);
+    let mut r = centered(area, w, h);
+    r.y = (area.y + 2).min(area.bottom().saturating_sub(r.height));
+    let inner = begin_dialog(f, th, area, hits, r, "Command palette");
+    if inner.height < 2 || inner.width < 8 {
+        return;
+    }
+    let iw = inner.width as usize;
+    f.render_widget(Paragraph::new(input_line("> ", &p.text, p.cursor, iw)), Rect::new(inner.x, inner.y, inner.width, 1));
+    let rows = inner.height as usize - 1;
+    p.rows = rows;
+    p.sel = p.sel.min(items.len().saturating_sub(1));
+    if p.sel < p.scroll {
+        p.scroll = p.sel;
+    } else if p.sel >= p.scroll + rows {
+        p.scroll = p.sel + 1 - rows;
+    }
+    if items.is_empty() {
+        f.render_widget(Paragraph::new(" nothing matches").style(th.dim), Rect::new(inner.x, inner.y + 1, inner.width, 1));
+    }
+    for (n, it) in items.iter().enumerate().skip(p.scroll).take(rows) {
+        let row = Rect::new(inner.x, inner.y + 1 + (n - p.scroll) as u16, inner.width, 1);
+        let name = format!(" {}: {}", it.menu, it.label);
+        let key_w = it.key.chars().count();
+        let left = fit(&name, iw.saturating_sub(key_w + 2));
+        let pad = " ".repeat(iw.saturating_sub(left.chars().count() + key_w + 1));
+        let style = if n == p.sel { th.bar_lit } else { Style::new() };
+        let key_style = if n == p.sel { th.bar_lit } else { th.dim };
+        f.render_widget(Paragraph::new(Line::from(vec![Span::styled(format!("{left}{pad}"), style), Span::styled(format!("{} ", it.key), key_style)])), row);
+        hits.push((row, Hit::PaletteRow(n)));
+    }
+}
+
 fn draw_confirm(f: &mut Frame, th: &Theme, area: Rect, c: &Confirm, hits: &mut Hits) {
     let widest = c.lines.iter().map(|l| l.chars().count()).max().unwrap_or(10) as u16 + 4;
     let r = centered(area, widest.max(34).min(area.width.saturating_sub(2).max(1)), (c.lines.len() as u16 + 4).min(area.height));
@@ -1044,8 +1157,8 @@ fn draw_confirm(f: &mut Frame, th: &Theme, area: Rect, c: &Confirm, hits: &mut H
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)));
     let by = inner.bottom().saturating_sub(1);
     let yes_w = c.yes.chars().count() as u16 + 4;
-    button(f, th, hits, Rect::new(inner.right().saturating_sub(10), by, 10, 1), "Cancel", Hit::ConfirmNo, false);
-    button(f, th, hits, Rect::new(inner.right().saturating_sub(10 + 1 + yes_w), by, yes_w, 1), c.yes, Hit::ConfirmYes, true);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(10), by, 10, 1), "Cancel", Hit::ConfirmNo, !c.yes_focused);
+    button(f, th, hits, Rect::new(inner.right().saturating_sub(10 + 1 + yes_w), by, yes_w, 1), c.yes, Hit::ConfirmYes, c.yes_focused);
 }
 
 #[cfg(test)]
@@ -1082,6 +1195,16 @@ mod tests {
         assert_eq!(sample(&two, 2, 0, 0.5), (0, 200, 0));
         // the last output pixel of a reduction stays inside the frame
         let _ = sample(&board, 100, 100, 3.0);
+    }
+
+    #[test]
+    fn counts_are_shortened() {
+        assert_eq!(human(0), "0");
+        assert_eq!(human(9_999), "9999");
+        assert_eq!(human(12_345), "12.3k");
+        assert_eq!(human(1_234_567), "1.2M");
+        assert_eq!(human(3_200_000_000), "3.2G");
+        assert_eq!(human(u64::MAX).chars().last(), Some('G'));
     }
 
     #[test]
