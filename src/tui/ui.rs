@@ -53,13 +53,14 @@ fn fit_end(s: &str, w: usize) -> String {
 }
 
 /// A pane's frame. The one that has the keyboard has a heavy border and a bold title as well as a
-/// colour, so it can be told from the others on a screen with no colours.
+/// colour, so it can be told from the others on a screen with no colours. The others are rounded,
+/// with a quiet title, so the focused pane is the one thing on the screen that is not.
 fn pane<'a>(th: &Theme, title: impl Into<String>, focused: bool) -> Block<'a> {
     let title = title.into();
     if focused {
         Block::bordered().border_type(BorderType::Thick).border_style(th.border_focus).title(Span::styled(title, th.title_focus))
     } else {
-        Block::bordered().border_style(th.border).title(title)
+        Block::bordered().border_type(BorderType::Rounded).border_style(th.border).title(Span::styled(title, th.dim))
     }
 }
 
@@ -618,7 +619,11 @@ fn draw_regs(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         } else {
             Style::new()
         };
-        vec![Span::styled(format!("{:<4} ", crate::disasm::reg_name(i)), th.accent), Span::styled(format!("{:016x}", s.regs[i]), style)]
+        // the digits that are only padding are faint, so the number in the register is what shows
+        let digits = format!("{:016x}", s.regs[i]);
+        let pad = digits.bytes().take(15).take_while(|&b| b == b'0').count();
+        let (pad, rest) = digits.split_at(pad);
+        vec![Span::styled(format!("{:<4} ", crate::disasm::reg_name(i)), th.accent), Span::styled(pad.to_string(), th.zero), Span::styled(rest.to_string(), style)]
     };
     let mut lines = vec![
         Line::from(vec![Span::styled("pc   ", th.accent), Span::raw(fit(&app.symbols.describe(s.pc), inner.width.saturating_sub(5) as usize))]),

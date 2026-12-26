@@ -1676,7 +1676,8 @@ fn instructions_and_memory_are_drawn_in_colours() {
     let (x, y) = find(&buf, "zero ").unwrap();
     assert_eq!(buf[(x + 5, y)].fg, th.zero.fg.unwrap());
     let (x, y) = find(&buf, "sp   ").unwrap();
-    assert_ne!(buf[(x + 5, y)].fg, th.zero.fg.unwrap());
+    assert_eq!(buf[(x + 5, y)].fg, th.zero.fg.unwrap(), "the padding in front of a number is faint too");
+    assert_ne!(buf[(x + 5 + 15, y)].fg, th.zero.fg.unwrap(), "but its last digit is not");
     // zero bytes in memory are faint, other bytes are not
     let (x, y) = find(&buf, "80000038  00").unwrap();
     assert_eq!(buf[(x + 10, y)].fg, th.zero.fg.unwrap());
