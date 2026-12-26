@@ -36,6 +36,14 @@ pub enum Layout {
     Screen,
 }
 
+/// A border that is being dragged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Drag {
+    Rows,
+    Column,
+    Regs,
+}
+
 /// What the lower right pane of the debugger shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lower {
@@ -57,6 +65,7 @@ pub enum Action {
     Settings,
     Quit,
     CopyConsole,
+    CopySelection,
     ClearConsole,
     GotoAddress,
     ToggleBreakpoint,
@@ -128,6 +137,7 @@ pub const MENUS: [MenuDef; 5] = [
         title: "Edit",
         hot: 'e',
         items: &[
+            item("Copy selection", "Alt-C", Action::CopySelection),
             item("Copy console text", "", Action::CopyConsole),
             item("Clear console", "", Action::ClearConsole),
             SEP,
@@ -215,10 +225,16 @@ pub enum Hit {
     DisRow(u64),
     /// The border between the console and the listing: drag to resize.
     Splitter,
+    /// The border between the listing and the right-hand column.
+    ColSplitter,
+    /// The border between the registers and the pane below them.
+    RegsSplitter,
     /// A row of the breakpoint list: click to see it in the listing.
     BreakRow(u64),
     /// The × of a row of the breakpoint list.
     BreakDel(u64),
+    /// An item of the right-click menu.
+    ContextItem(usize),
     OpenProgramButton,
     /// The welcome screen's button for the kernel in the settings.
     BootButton,
@@ -334,6 +350,28 @@ pub enum Modal {
     Message(Message),
     Confirm(Confirm),
     Palette(Palette),
+    Context(Context),
+}
+
+/// What a right-click can do to what is under the mouse.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ContextAction {
+    ToggleBreak(u64),
+    RunTo(u64),
+    ShowInMemory(u64),
+    ShowInListing(u64),
+    CopyAddress(u64),
+    CopySelection,
+    CopyConsole,
+    ClearConsole,
+}
+
+/// The little menu a right-click opens, with its top left corner where the mouse was.
+pub struct Context {
+    pub x: u16,
+    pub y: u16,
+    pub items: Vec<(String, ContextAction, bool)>,
+    pub sel: usize,
 }
 
 /// How to start.
@@ -370,7 +408,8 @@ pub struct App {
     pub console_scroll: usize,
     /// Where the console's text is on the screen (set when it is drawn; empty when it is not shown).
     pub console_inner: Rect,
-    /// The text selected with the mouse: its two ends as (row, column) in the console's view.
+    /// The text selected with the mouse: its two ends as (row, column), the row counted from the oldest row
+    /// the console keeps, so a selection stays on its text while the view scrolls.
     pub selection: Option<((usize, usize), (usize, usize))>,
     sel_anchor: Option<(usize, usize)>,
     pub focus: Focus,
@@ -378,6 +417,8 @@ pub struct App {
     /// The debugger shows only the focused pane, as big as the screen.
     pub zoom: bool,
     pub theme: Theme,
+    /// The setting `theme` was made from (empty: make it again at the next frame).
+    theme_name: String,
     pub lower: Lower,
     pub mem_addr: u64,
     pub mem_rows: usize,
@@ -390,7 +431,15 @@ pub struct App {
     pub split: Option<u16>,
     /// The left column of the debugger as last drawn, to turn a drag into a share.
     pub split_area: Rect,
-    split_drag: bool,
+    /// The border being dragged, while the button is down.
+    drag: Option<Drag>,
+    /// The width of the right-hand column (registers and the lower pane), once dragged.
+    pub col_w: Option<u16>,
+    /// The height of the register pane, once dragged.
+    pub regs_h: Option<u16>,
+    /// The debugger's whole area and its right-hand column as last drawn.
+    pub debug_area: Rect,
+    pub right_area: Rect,
     pub dis_shift: i32,
     pub dis_rows: usize,
     pub reg_scroll: usize,
@@ -414,6 +463,7 @@ pub struct App {
     pub exit_code: i32,
     pub hits: Vec<(Rect, Hit)>,
     pub last_click: Option<(Instant, u16, u16)>,
+    click_count: u8,
     /// Text to put on the host's clipboard (the event loop writes it as an OSC 52 sequence).
     pub clipboard: Option<String>,
     pub mips: f64,
@@ -540,6 +590,7 @@ impl App {
             layout: Layout::Debugger,
             zoom: false,
             theme,
+            theme_name: String::new(),
             lower: Lower::Memory,
             mem_addr: RAM_BASE,
             mem_rows: 8,
@@ -548,7 +599,11 @@ impl App {
             dis_cursor: None,
             split: None,
             split_area: Rect::default(),
-            split_drag: false,
+            drag: None,
+            col_w: None,
+            regs_h: None,
+            debug_area: Rect::default(),
+            right_area: Rect::default(),
             dis_shift: 0,
             dis_rows: 16,
             reg_scroll: 0,
@@ -566,6 +621,7 @@ impl App {
             exit_code: 0,
             hits: Vec::new(),
             last_click: None,
+            click_count: 0,
             clipboard: None,
             mips: 0.0,
             ips_mark: (Instant::now(), 0),
@@ -825,6 +881,7 @@ impl App {
             Action::ZoomPane => has && self.layout == Layout::Debugger,
             Action::ToggleBreakpoint | Action::ClearBreakpoints => has,
             Action::CopyConsole | Action::ClearConsole => true,
+            Action::CopySelection => self.selection.is_some(),
             Action::Run => matches!(state, Some(RunState::Paused)),
             Action::Pause => matches!(state, Some(RunState::Running)),
             Action::Step | Action::Step10 => matches!(state, Some(RunState::Paused)),
@@ -933,6 +990,7 @@ impl App {
             }
             Action::Settings => self.modal = Modal::Settings(SettingsDlg::new(self.settings.clone())),
             Action::Quit => self.quit = true,
+            Action::CopySelection => self.copy_selection(),
             Action::CopyConsole => {
                 let t = self.console.text();
                 self.say(if t.is_empty() { "the console is empty".to_string() } else { format!("copied {} characters (if your terminal allows it)", t.chars().count()) });
@@ -1147,13 +1205,38 @@ impl App {
     }
 
     /// The settings dialog's OK.
+    /// Where a `custom` theme is read from: a file called `theme` next to the settings file.
+    pub fn theme_path(&self) -> Option<PathBuf> {
+        self.config.as_ref().and_then(|c| c.parent()).map(|d| d.join(super::theme::CUSTOM_FILE))
+    }
+
+    /// Make `self.theme` the colours that are chosen: those of the Settings dialog while it is open (so a
+    /// choice shows at once, and Cancel puts it back), otherwise the saved setting. A custom theme that
+    /// cannot be read is said so, and the dark theme is used.
+    pub fn sync_theme(&mut self) {
+        let want = match &self.modal {
+            Modal::Settings(d) => d.s.theme.clone(),
+            _ => self.settings.theme.clone(),
+        };
+        if want == self.theme_name {
+            return;
+        }
+        self.theme = match Theme::resolve(&want, self.theme_path().as_deref()) {
+            Ok(t) => t,
+            Err(e) => {
+                self.fail(e);
+                Theme::dark()
+            }
+        };
+        self.theme_name = want;
+    }
+
     fn apply_settings(&mut self, dlg: SettingsDlg) {
         if let Err(e) = dlg.s.validate() {
             self.modal = Modal::Settings(SettingsDlg { error: e, ..dlg });
             return;
         }
         let new = dlg.s;
-        self.theme = Theme::named(&new.theme);
         if let Ok(v) = new.volume_percent() {
             self.volume.store(v, Ordering::Relaxed); // takes effect at once, no restart
         }
@@ -1206,6 +1289,9 @@ impl App {
             let said = format!("{}; could not save them: {e}", self.msg);
             self.fail(said);
         }
+        // last, so that a theme file with a mistake in it is what the message says
+        self.theme_name.clear(); // read a custom theme's file again
+        self.sync_theme();
     }
 
     // ---- keys
@@ -1246,6 +1332,7 @@ impl App {
             KeyCode::F(2) => return self.cycle_focus(),
             KeyCode::Char('z') if alt => return self.do_action(Action::ZoomPane),
             KeyCode::Char('p') if alt => return self.do_action(Action::Palette),
+            KeyCode::Char('c') if alt => return self.copy_selection(),
             KeyCode::Char(c) if alt => {
                 if let Some(i) = MENUS.iter().position(|m| m.hot == c.to_ascii_lowercase()) {
                     return self.open_menu(i);
@@ -1298,7 +1385,7 @@ impl App {
                 input::insert_str(&mut p.text, &mut p.cursor, &text);
                 p.sel = 0;
             }
-            Modal::Message(_) | Modal::Confirm(_) => {}
+            Modal::Message(_) | Modal::Confirm(_) | Modal::Context(_) => {}
             Modal::None => {
                 if self.focus == Focus::Console && self.menu.is_none() {
                     // a program that asked for it (bash, vim) is told where the paste starts and ends
@@ -1475,6 +1562,32 @@ impl App {
                 }
                 self.modal = Modal::Message(m);
             }
+            Modal::Context(mut c) => {
+                let n = c.items.len();
+                let usable = |c: &Context, i: usize| c.items[i].2;
+                match k.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => {
+                        if let Some((_, a, true)) = c.items.get(c.sel).cloned() {
+                            self.run_context(a);
+                            return;
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab => {
+                        let step: isize = if matches!(k.code, KeyCode::Up | KeyCode::BackTab) { -1 } else { 1 };
+                        let mut i = c.sel as isize;
+                        for _ in 0..n {
+                            i = (i + step).rem_euclid(n as isize);
+                            if usable(&c, i as usize) {
+                                c.sel = i as usize;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.modal = Modal::Context(c);
+            }
             Modal::Palette(mut p) => {
                 let n = self.palette_items(&p.text).len();
                 let page = p.rows.max(2) - 1;
@@ -1590,20 +1703,33 @@ impl App {
         self.selection_ends().is_some_and(|(a, b)| (row, col) >= a && (row, col) <= b)
     }
 
-    /// The selected text, one line per row, without the blanks at the ends of rows.
+    /// The selected text. Rows are joined with a newline, except where the console wrapped a long line (that
+    /// is one line of text again); blanks at the end of a row are dropped.
     pub fn selection_text(&self) -> String {
         let Some((a, b)) = self.selection_ends() else { return String::new() };
-        let (w, h) = (self.console_inner.width as usize, self.console_inner.height as usize);
-        let (rows, _) = self.console.view(h, self.console_scroll);
-        let mut out = Vec::new();
+        let cols = (self.console_inner.width as usize).max(1);
+        let mut out = String::new();
         for r in a.0..=b.0 {
-            let Some(line) = rows.get(r) else { break };
+            let Some(line) = self.console.line_at(r) else { break };
             let from = if r == a.0 { a.1 } else { 0 };
             let to = if r == b.0 { b.1 } else { usize::MAX };
-            let text: String = line.cells.iter().take(w).enumerate().filter(|(x, _)| *x >= from && *x <= to).map(|(_, c)| c.ch).collect();
-            out.push(text.trim_end().to_string());
+            // rows made when the pane was wider can be longer than it is now; the pane is what is shown
+            let text: String = line.cells.iter().take(cols).enumerate().filter(|(x, _)| *x >= from && *x <= to).map(|(_, c)| c.ch).collect();
+            if line.wrapped && r < b.0 {
+                out.push_str(&text);
+            } else {
+                out.push_str(text.trim_end());
+                if r < b.0 {
+                    out.push('\n');
+                }
+            }
         }
-        out.join("\n")
+        out
+    }
+
+    /// Where the console's view starts, counting rows as the selection does.
+    pub fn console_view_start(&self) -> usize {
+        self.console.view_start(self.console_inner.height as usize, self.console_scroll)
     }
 
     /// The console cell under a screen position, if it is over the console's text.
@@ -1618,24 +1744,32 @@ impl App {
         }
         let c = col.clamp(r.x, r.right() - 1) - r.x;
         let y = row.clamp(r.y, r.bottom() - 1) - r.y;
-        Some((y as usize, c as usize))
+        Some((self.console_view_start() + y as usize, c as usize))
     }
 
     /// Put the selection on the host's clipboard.
     fn copy_selection(&mut self) {
         let text = self.selection_text();
-        if !text.is_empty() {
+        if text.is_empty() {
+            self.say("nothing is selected: drag over the console text");
+        } else {
             self.say(format!("copied {} characters (if your terminal allows it)", text.chars().count()));
             self.clipboard = Some(text);
         }
     }
 
     /// Select the word (or run of spaces) at a cell, and copy it.
+    /// Select the whole row at a cell, and copy it.
+    fn select_line(&mut self, (row, _): (usize, usize)) {
+        let Some(line) = self.console.line_at(row) else { return };
+        let last = line.cells.len().min((self.console_inner.width as usize).max(1)).saturating_sub(1);
+        self.selection = Some(((row, 0), (row, last)));
+        self.copy_selection();
+    }
+
     fn select_word(&mut self, (row, col): (usize, usize)) {
-        let (w, h) = (self.console_inner.width as usize, self.console_inner.height as usize);
-        let (rows, _) = self.console.view(h, self.console_scroll);
-        let Some(line) = rows.get(row) else { return };
-        let cells: Vec<char> = line.cells.iter().take(w).map(|c| c.ch).collect();
+        let Some(line) = self.console.line_at(row) else { return };
+        let cells: Vec<char> = line.cells.iter().take((self.console_inner.width as usize).max(1)).map(|c| c.ch).collect();
         let Some(&at) = cells.get(col) else { return };
         let class = |c: char| c.is_whitespace();
         let mut a = col;
@@ -1684,6 +1818,11 @@ impl App {
         let hit = self.hit_at(m.column, m.row);
         match m.kind {
             MouseEventKind::Moved => {
+                if let (Modal::Context(c), Some(Hit::ContextItem(i))) = (&mut self.modal, hit) {
+                    if c.items.get(i).is_some_and(|it| it.2) {
+                        c.sel = i;
+                    }
+                }
                 if let Some(ms) = self.menu {
                     match hit {
                         Some(Hit::MenuTitle(i)) if i != ms.menu => self.open_menu(i),
@@ -1694,24 +1833,28 @@ impl App {
                     }
                 }
             }
+            MouseEventKind::Down(MouseButton::Right) => self.right_click(m, hit),
             MouseEventKind::Down(MouseButton::Left) => self.click(m, hit),
             MouseEventKind::Drag(MouseButton::Left) => {
-                if self.split_drag {
-                    let a = self.split_area;
-                    if a.height > 4 {
-                        let pct = (m.row.saturating_sub(a.y) as u32 + 1) * 100 / a.height as u32;
-                        self.split = Some(pct.clamp(15, 85) as u16);
-                    }
+                if let Some(d) = self.drag {
+                    self.drag_to(d, m.column, m.row);
                     return;
                 }
                 if let Some(anchor) = self.sel_anchor {
+                    // dragging past the top or bottom edge scrolls (further past, faster)
+                    let r = self.console_inner;
+                    if m.row < r.y {
+                        self.console_scroll = (self.console_scroll + (r.y - m.row).min(5) as usize).min(self.console.max_scroll());
+                    } else if m.row >= r.bottom() {
+                        self.console_scroll = self.console_scroll.saturating_sub((m.row - r.bottom() + 1).min(5) as usize);
+                    }
                     if let Some(at) = self.console_cell(m.column, m.row, true) {
                         self.selection = (at != anchor).then_some((anchor, at));
                     }
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                self.split_drag = false;
+                self.drag = None;
                 if self.sel_anchor.take().is_some() && self.selection.is_some() {
                     self.copy_selection();
                 }
@@ -1743,7 +1886,6 @@ impl App {
         }
         match hit {
             Some(Hit::Pane(Focus::Console)) => {
-                self.selection = None;
                 self.console_scroll = if dir < 0 { self.console_scroll + 3 } else { self.console_scroll.saturating_sub(3) };
             }
             Some(Hit::Pane(Focus::Memory)) | Some(Hit::LowerPane) if self.lower == Lower::Memory => self.scroll_memory(3 * dir),
@@ -1753,10 +1895,113 @@ impl App {
         }
     }
 
+    /// A right-click: a small menu of what can be done with what is under the mouse.
+    fn right_click(&mut self, m: MouseEvent, hit: Option<Hit>) {
+        if !matches!(self.modal, Modal::None | Modal::Context(_)) {
+            return;
+        }
+        self.menu = None;
+        let paused = matches!(self.state(), Some(RunState::Paused));
+        let bp = |app: &App, a: u64| app.snap.as_ref().is_some_and(|s| s.breakpoints.contains(&a));
+        let items: Vec<(String, ContextAction, bool)> = match hit {
+            Some(Hit::DisRow(a) | Hit::DisGutter(a)) => {
+                self.focus = Focus::Disasm;
+                self.dis_cursor = Some(a);
+                vec![
+                    (if bp(self, a) { "Remove breakpoint" } else { "Set breakpoint" }.into(), ContextAction::ToggleBreak(a), true),
+                    ("Run to here".into(), ContextAction::RunTo(a), paused),
+                    ("Show in memory".into(), ContextAction::ShowInMemory(a), true),
+                    ("Copy address".into(), ContextAction::CopyAddress(a), true),
+                ]
+            }
+            Some(Hit::BreakRow(a) | Hit::BreakDel(a)) => vec![
+                ("Show in listing".into(), ContextAction::ShowInListing(a), true),
+                ("Remove breakpoint".into(), ContextAction::ToggleBreak(a), true),
+                ("Copy address".into(), ContextAction::CopyAddress(a), true),
+            ],
+            Some(Hit::Pane(Focus::Console)) if self.layout != Layout::Screen => vec![
+                ("Copy selection".into(), ContextAction::CopySelection, self.selection.is_some()),
+                ("Copy console text".into(), ContextAction::CopyConsole, true),
+                ("Clear console".into(), ContextAction::ClearConsole, true),
+            ],
+            _ => {
+                self.modal = Modal::None;
+                return;
+            }
+        };
+        let sel = items.iter().position(|i| i.2).unwrap_or(0);
+        self.modal = Modal::Context(Context { x: m.column, y: m.row, items, sel });
+    }
+
+    /// Do what a right-click menu item says.
+    fn run_context(&mut self, a: ContextAction) {
+        match a {
+            ContextAction::ToggleBreak(addr) => {
+                let on = self.snap.as_ref().is_some_and(|s| !s.breakpoints.contains(&addr));
+                self.send(Cmd::Break(addr, on));
+            }
+            ContextAction::RunTo(addr) => {
+                self.dis_cursor = Some(addr);
+                self.do_action(Action::RunToCursor);
+            }
+            ContextAction::ShowInMemory(addr) => {
+                let ram = self.snap.as_ref().map_or(0, |s| s.ram);
+                if addr < RAM_BASE || addr >= RAM_BASE + ram {
+                    self.fail(format!("{addr:#x} is not in RAM ({RAM_BASE:#x}..{:#x})", RAM_BASE + ram));
+                } else {
+                    self.mem_addr = addr & !(self.mem_bpr as u64 - 1);
+                    self.focus = Focus::Memory;
+                    self.lower = Lower::Memory;
+                }
+            }
+            ContextAction::ShowInListing(addr) => {
+                self.focus = Focus::Disasm;
+                self.dis_anchor = Some(addr);
+                self.dis_shift = 0;
+                self.dis_cursor = Some(addr);
+            }
+            ContextAction::CopyAddress(addr) => {
+                self.clipboard = Some(format!("{addr:#x}"));
+                self.say(format!("copied {addr:#x} (if your terminal allows it)"));
+            }
+            ContextAction::CopySelection => self.copy_selection(),
+            ContextAction::CopyConsole => self.do_action(Action::CopyConsole),
+            ContextAction::ClearConsole => self.do_action(Action::ClearConsole),
+        }
+    }
+
+    /// Move a dragged border to where the mouse is, keeping every pane big enough to use.
+    fn drag_to(&mut self, d: Drag, col: u16, row: u16) {
+        match d {
+            Drag::Rows => {
+                let a = self.split_area;
+                if a.height > 4 {
+                    let pct = (row.saturating_sub(a.y) as u32 + 1) * 100 / a.height as u32;
+                    self.split = Some(pct.clamp(15, 85) as u16);
+                }
+            }
+            Drag::Column => {
+                let a = self.debug_area;
+                if a.width >= 64 {
+                    self.col_w = Some(a.right().saturating_sub(col).clamp(30, a.width - 30));
+                }
+            }
+            Drag::Regs => {
+                let a = self.right_area;
+                if a.height >= 12 {
+                    self.regs_h = Some((row.saturating_sub(a.y) + 1).clamp(6, a.height - 5));
+                }
+            }
+        }
+    }
+
     fn click(&mut self, m: MouseEvent, hit: Option<Hit>) {
         let now = Instant::now();
-        let double = self.last_click.is_some_and(|(t, c, r)| now.duration_since(t) < DOUBLE_CLICK && c == m.column && r == m.row);
-        self.last_click = if double { None } else { Some((now, m.column, m.row)) };
+        let repeat = self.last_click.is_some_and(|(t, c, r)| now.duration_since(t) < DOUBLE_CLICK && c == m.column && r == m.row);
+        // a third quick click is a triple click; a fourth starts again
+        self.click_count = if repeat && self.click_count < 3 { self.click_count + 1 } else { 1 };
+        let double = self.click_count == 2;
+        self.last_click = Some((now, m.column, m.row));
 
         if !matches!(self.modal, Modal::None) {
             return self.modal_click(hit, double);
@@ -1774,20 +2019,22 @@ impl App {
             }
             return;
         }
-        self.selection = None;
+        if !matches!(hit, Some(Hit::MenuTitle(_))) {
+            self.selection = None; // a menu can still copy it
+        }
         match hit {
             Some(Hit::MenuTitle(i)) => self.open_menu(i),
             Some(Hit::Pane(f)) => {
                 if self.layout == Layout::Debugger {
                     self.focus = f;
                 }
-                // pressing in the console starts a selection; twice quickly takes a word
+                // pressing in the console starts a selection; twice quickly takes a word, three times the row
                 if f == Focus::Console && self.layout != Layout::Screen {
                     if let Some(at) = self.console_cell(m.column, m.row, false) {
-                        if double {
-                            self.select_word(at);
-                        } else {
-                            self.sel_anchor = Some(at);
+                        match self.click_count {
+                            2 => self.select_word(at),
+                            3 => self.select_line(at),
+                            _ => self.sel_anchor = Some(at),
                         }
                     }
                 }
@@ -1801,11 +2048,21 @@ impl App {
                 self.focus = Focus::Disasm;
                 self.dis_cursor = Some(addr);
             }
-            Some(Hit::Splitter) => {
+            Some(h @ (Hit::Splitter | Hit::ColSplitter | Hit::RegsSplitter)) => {
+                let d = match h {
+                    Hit::Splitter => Drag::Rows,
+                    Hit::ColSplitter => Drag::Column,
+                    _ => Drag::Regs,
+                };
                 if double {
-                    self.split = None;
+                    // back to the automatic size
+                    match d {
+                        Drag::Rows => self.split = None,
+                        Drag::Column => self.col_w = None,
+                        Drag::Regs => self.regs_h = None,
+                    }
                 } else {
-                    self.split_drag = true;
+                    self.drag = Some(d);
                 }
             }
             Some(Hit::BreakRow(addr)) => {
@@ -1828,6 +2085,15 @@ impl App {
             Modal::Message(m) => {
                 if hit != Some(Hit::MsgOk) {
                     self.modal = Modal::Message(m);
+                }
+            }
+            Modal::Context(c) => {
+                // a click on an item that can be used runs it; anywhere else closes the menu
+                if let Some(Hit::ContextItem(i)) = hit {
+                    match c.items.get(i).cloned() {
+                        Some((_, a, true)) => self.run_context(a),
+                        _ => self.modal = Modal::Context(c),
+                    }
                 }
             }
             Modal::Palette(p) => match hit {
@@ -1909,7 +2175,10 @@ pub fn help_message() -> Message {
             l("  Alt-Z zoom the focused pane to the whole screen (again to undo)"),
             l("  Alt-P command palette: type a few letters of any menu command"),
             l("  Drag the border under the console to resize it (double-click resets)"),
-            l("  Drag over console text to select and copy it; double-click a word"),
+            l("  Drag over console text to select and copy it (it follows the text when you scroll;"),
+            l("    drag past the edge to scroll); double-click a word, triple-click a row; Alt-C copies again"),
+            l("  Right-click an instruction, a breakpoint or the console for a menu of what to do with it"),
+            l("  Drag the borders of the registers and of the right-hand column to resize them"),
             l(""),
             l("Console pane (the guest's keyboard)"),
             l("  every key goes to the program, so Ctrl-C reaches it too."),

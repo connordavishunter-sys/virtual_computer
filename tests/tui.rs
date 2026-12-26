@@ -1723,9 +1723,13 @@ fn the_colours_are_a_setting_and_mono_has_none() {
     assert!(matches!(&app.modal, Modal::Settings(d) if d.field() == pebble::tui::settings::Field::Theme));
     let s = screen(&mut app);
     assert!(has(&s, "Colours") && has(&s, "< mono >"), "{s}");
-    press(&mut app, KeyCode::Right); // mono -> auto
+    press(&mut app, KeyCode::Right); // mono -> custom (no file: said so, and dark is used)
+    press(&mut app, KeyCode::Right); // -> auto
     press(&mut app, KeyCode::Right); // -> dark
     press(&mut app, KeyCode::Right); // -> light
+    // the choice shows at once, behind the dialog
+    screen(&mut app);
+    assert_eq!(app.theme, pebble::tui::theme::Theme::light());
     press(&mut app, KeyCode::Left); // -> dark
     press(&mut app, KeyCode::Enter);
     assert!(matches!(app.modal, Modal::None));
@@ -1970,8 +1974,10 @@ fn text_dragged_over_in_the_console_is_selected_and_copied() {
     let _ = rows;
     // find the row holding "hello world" in the view
     let (view, _) = app.console.view(r.height as usize, 0);
-    let first = view.iter().position(|l| l.cells.iter().map(|c| c.ch).collect::<String>().starts_with("hello world")).expect("hello in the view");
-    let (y0, x0) = (r.y + first as u16, r.x);
+    let at = view.iter().position(|l| l.cells.iter().map(|c| c.ch).collect::<String>().starts_with("hello world")).expect("hello in the view");
+    let (y0, x0) = (r.y + at as u16, r.x);
+    // selections count rows from the oldest one the console keeps
+    let first = app.console_view_start() + at;
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x0 + 6, y0);
     mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x0 + 3, y0 + 1);
     // ends are put in reading order whichever way the drag went
@@ -1996,7 +2002,7 @@ fn text_dragged_over_in_the_console_is_selected_and_copied() {
     assert_eq!(app.selection_text(), "world");
     // a drag that starts outside the console selects nothing
     app.clipboard = None;
-    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 1, 0);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 1, 39);
     mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x0 + 5, y0 + 1);
     assert!(app.selection.is_none());
 }
@@ -2071,4 +2077,347 @@ fn breakpoints_are_listed_and_run_to_cursor_stops_where_asked() {
     press(&mut app, KeyCode::Char('c'));
     wait(&mut app, "the breakpoint", |a| a.snap.as_ref().is_some_and(|s| s.state == RunState::Paused && s.pc == rows[5]));
     assert!(app.snap.as_ref().unwrap().why.starts_with("breakpoint"));
+}
+
+#[test]
+fn a_theme_shows_while_choosing_and_cancel_puts_the_old_one_back() {
+    use pebble::tui::theme::Theme;
+    let dir = tmp("preview");
+    let mut app = empty_app(&dir);
+    screen(&mut app);
+    let before = app.theme;
+    app.do_action(Action::Settings);
+    for _ in 0..pebble::tui::settings::FIELDS.len() {
+        if matches!(&app.modal, Modal::Settings(d) if d.field() == pebble::tui::settings::Field::Theme) {
+            break;
+        }
+        press(&mut app, KeyCode::Tab);
+    }
+    for (name, want) in [("light", Theme::light()), ("contrast", Theme::contrast()), ("mono", Theme::mono())] {
+        while !matches!(&app.modal, Modal::Settings(d) if d.s.theme == name) {
+            press(&mut app, KeyCode::Right);
+        }
+        screen(&mut app);
+        assert_eq!(app.theme, want, "{name} is shown while choosing");
+    }
+    assert_eq!(app.settings.theme, "auto", "nothing is kept yet");
+    press(&mut app, KeyCode::Esc);
+    screen(&mut app);
+    assert_eq!(app.theme, before, "cancel puts the old colours back");
+    assert_eq!(app.settings.theme, "auto");
+}
+
+#[test]
+fn a_custom_theme_is_read_from_a_file_and_a_bad_one_is_reported() {
+    use pebble::tui::theme::Theme;
+    use ratatui::style::Color;
+    let dir = tmp("custom");
+    let file = dir.join("theme");
+    std::fs::write(&file, "base = light\nbar_lit = white on #aa2200 bold\n").unwrap();
+    let settings = Settings { theme: "custom".into(), ..settings_for(&dir, false) };
+    let mut app = App::new(Launch { settings, program: None, restore: None, config: Some(dir.join("config")) }).unwrap();
+    screen(&mut app);
+    assert_eq!(app.theme.reg, Theme::light().reg);
+    assert_eq!(app.theme.bar_lit.bg, Some(Color::Rgb(0xaa, 0x22, 0)));
+    assert!(!app.msg_err, "{}", app.msg);
+    // the menu is lit in the new colour
+    press(&mut app, KeyCode::F(10));
+    let buf = buffer(&mut app, 100, 30);
+    let (x, y) = find(&buf, "File").unwrap();
+    assert_eq!(buf[(x, y)].bg, Color::Rgb(0xaa, 0x22, 0));
+    // a file with a mistake: said once, with its line, and the dark colours are used
+    std::fs::write(&file, "dim = cyan\nbar = loud\n").unwrap();
+    app.do_action(Action::Settings);
+    press(&mut app, KeyCode::Enter); // OK: applies, which reads the file again
+    screen(&mut app);
+    assert!(app.msg_err && app.msg.contains("line 2") && app.msg.contains("loud"), "{}", app.msg);
+    assert_eq!(app.theme, Theme::dark());
+}
+
+/// An app whose console holds `n` numbered lines and has been drawn, so there is scrollback to select in.
+fn app_with_scrollback(name: &str, n: usize) -> App {
+    let dir = tmp(name);
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    lines_at(&mut app, 120, 40);
+    for i in 0..n {
+        app.console.feed(format!("line {i:03}\r\n").as_bytes());
+    }
+    lines_at(&mut app, 120, 40);
+    app
+}
+
+#[test]
+fn a_selection_stays_on_its_text_when_the_view_scrolls_and_dragging_past_the_edge_scrolls() {
+    let mut app = app_with_scrollback("selscroll", 100);
+    let r = app.console_inner;
+    // select the bottom rows, then scroll back with the wheel: the selection is still on the same lines
+    let bottom = r.bottom() - 1;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x, bottom - 2);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), r.x + 7, bottom - 1);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), r.x + 7, bottom - 1);
+    let text = app.selection_text();
+    assert!(text.starts_with("line ") && text.lines().count() == 2, "{text:?}");
+    mouse(&mut app, MouseEventKind::ScrollUp, r.x + 3, r.y + 3);
+    assert!(app.console_scroll > 0);
+    assert_eq!(app.selection_text(), text, "the wheel does not lose it");
+    let buf = buffer(&mut app, 120, 40);
+    let _ = buf;
+    // drag from the top row up past the edge: it scrolls back and the selection grows to cover what went by
+    app.console_scroll = 0;
+    lines_at(&mut app, 120, 40);
+    let r = app.console_inner;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x, r.y + 1);
+    for _ in 0..6 {
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), r.x + 2, r.y.saturating_sub(1).max(1) - 1);
+    }
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), r.x + 2, 0);
+    assert!(app.console_scroll >= 6, "scrolled: {}", app.console_scroll);
+    let rows = app.selection_text().lines().count();
+    assert!(rows > 6, "the selection covers rows that scrolled out of the pane: {rows}");
+    // a drag past the bottom scrolls forward again
+    let was = app.console_scroll;
+    lines_at(&mut app, 120, 40);
+    let r = app.console_inner;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x, r.y + 2);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), r.x + 2, r.bottom() + 2);
+    assert!(app.console_scroll < was);
+}
+
+#[test]
+fn three_clicks_take_a_row_and_a_wrapped_line_copies_as_one() {
+    let mut app = app_with_scrollback("triple", 3);
+    app.console.feed(b"alpha beta gamma\r\n");
+    lines_at(&mut app, 120, 40);
+    let r = app.console_inner;
+    let (view, _) = app.console.view(r.height as usize, 0);
+    let at = view.iter().position(|l| l.text().starts_with("alpha beta")).unwrap();
+    let y = r.y + at as u16;
+    for _ in 0..3 {
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x + 8, y);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), r.x + 8, y);
+    }
+    assert_eq!(app.selection_text(), "alpha beta gamma");
+    assert_eq!(app.clipboard.as_deref(), Some("alpha beta gamma"));
+    // a fourth click starts over with a single click: nothing is selected
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x + 8, y);
+    assert!(app.selection.is_none());
+    // a line the console wrapped at the pane's edge is one line of text again
+    let w = r.width as usize;
+    let long = "x".repeat(w) + "tail";
+    app.console.feed(long.as_bytes());
+    app.console.feed(b"\r\n");
+    lines_at(&mut app, 120, 40);
+    let r = app.console_inner;
+    let (view, _) = app.console.view(r.height as usize, 0);
+    let at = view.iter().position(|l| l.text().starts_with("xxxx")).unwrap();
+    let start = app.console_view_start() + at;
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x, r.y + at as u16);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), r.x + 3, r.y + at as u16 + 1);
+    assert_eq!(app.selection_ends(), Some(((start, 0), (start + 1, 3))));
+    assert_eq!(app.selection_text(), "x".repeat(w) + "tail");
+}
+
+#[test]
+fn the_selection_is_copied_from_the_keyboard_or_the_edit_menu() {
+    let mut app = app_with_scrollback("copysel", 5);
+    let r = app.console_inner;
+    app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
+    assert!(app.msg.contains("nothing is selected"), "{}", app.msg);
+    assert!(app.clipboard.is_none());
+    // not offered in the menu until there is something to copy
+    let edit = MENUS.iter().position(|m| m.title == "Edit").unwrap();
+    assert!(!app.enabled(Action::CopySelection));
+    let (view, _) = app.console.view(r.height as usize, 0);
+    let at = view.iter().rposition(|l| l.text().starts_with("line 004")).unwrap();
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x, r.y + at as u16);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), r.x + 7, r.y + at as u16);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), r.x + 7, r.y + at as u16);
+    app.clipboard = None;
+    assert!(app.enabled(Action::CopySelection) && app.palette_items("copy sel").iter().any(|i| i.label == "Copy selection"));
+    app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT));
+    assert_eq!(app.clipboard.as_deref(), Some("line 004"));
+    // opening Edit with the mouse keeps the selection, and its item copies it
+    app.clipboard = None;
+    lines_at(&mut app, 120, 40);
+    click_hit(&mut app, Hit::MenuTitle(edit));
+    assert!(app.selection.is_some());
+    let item = MENUS[edit].items.iter().position(|i| i.action == Some(Action::CopySelection)).unwrap();
+    lines_at(&mut app, 120, 40);
+    click_hit(&mut app, Hit::MenuItem(edit, item));
+    assert_eq!(app.clipboard.as_deref(), Some("line 004"));
+}
+
+#[test]
+fn the_right_hand_column_and_the_registers_can_be_resized_by_dragging_their_borders() {
+    let dir = tmp("columns");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    lines_at(&mut app, 140, 40);
+    let handle = |app: &App, h: Hit| app.hits.iter().rev().find(|(_, x)| *x == h).map(|(r, _)| *r).unwrap_or_else(|| panic!("no {h:?}"));
+    let (w0, h0) = (app.right_area.width, app.right_area.height);
+    let regs0 = {
+        let bar = handle(&app, Hit::RegsSplitter);
+        bar.y - app.right_area.y + 1
+    };
+    // wider: drag the left border of the column to the left
+    let bar = handle(&app, Hit::ColSplitter);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), bar.x, bar.y + 3);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), bar.x - 12, bar.y + 3);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), bar.x - 12, bar.y + 3);
+    lines_at(&mut app, 140, 40);
+    assert!(app.right_area.width >= w0 + 11, "{} -> {}", w0, app.right_area.width);
+    assert_eq!(app.right_area.height, h0);
+    // never so far that a pane is lost
+    let bar = handle(&app, Hit::ColSplitter);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), bar.x, bar.y + 3);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 0, bar.y + 3);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 0, bar.y + 3);
+    lines_at(&mut app, 140, 40);
+    assert!(app.right_area.width <= 140 - 30 && app.right_area.width >= 30);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 139, 20);
+    let bar = handle(&app, Hit::ColSplitter);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), bar.x, bar.y + 3);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 139, bar.y + 3);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 139, bar.y + 3);
+    lines_at(&mut app, 140, 40);
+    assert_eq!(app.right_area.width, 30, "narrowest");
+    // taller registers
+    let bar = handle(&app, Hit::RegsSplitter);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), bar.x + 2, bar.y);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), bar.x + 2, bar.y + 6);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), bar.x + 2, bar.y + 6);
+    lines_at(&mut app, 140, 40);
+    let bar2 = handle(&app, Hit::RegsSplitter);
+    assert!(bar2.y - app.right_area.y + 1 >= regs0 + 5, "{regs0} -> {}", bar2.y - app.right_area.y + 1);
+    // a double click on either puts it back
+    for h in [Hit::ColSplitter, Hit::RegsSplitter] {
+        let bar = handle(&app, h);
+        click_at(&mut app, bar.x + 1, bar.y + 1.min(bar.height - 1));
+        click_at(&mut app, bar.x + 1, bar.y + 1.min(bar.height - 1));
+    }
+    assert!(app.col_w.is_none() && app.regs_h.is_none());
+    lines_at(&mut app, 140, 40);
+    assert_eq!((app.right_area.width, app.right_area.height), (w0, h0));
+    // and the drawing copes with any size once they are set
+    app.col_w = Some(70);
+    app.regs_h = Some(25);
+    for (w, h) in [(84, 20), (90, 12), (200, 60), (60, 10), (30, 5)] {
+        lines_at(&mut app, w, h);
+    }
+}
+
+fn right_click(app: &mut App, col: u16, row: u16) {
+    mouse(app, MouseEventKind::Down(MouseButton::Right), col, row);
+}
+
+fn context_labels(app: &App) -> Vec<(String, bool)> {
+    match &app.modal {
+        Modal::Context(c) => c.items.iter().map(|(l, _, u)| (l.clone(), *u)).collect(),
+        _ => panic!("no right-click menu"),
+    }
+}
+
+#[test]
+fn right_clicking_an_instruction_offers_what_can_be_done_with_its_address() {
+    let dir = tmp("context");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    lines_at(&mut app, 120, 40);
+    let rows: Vec<u64> = app.snap.as_ref().unwrap().dis.iter().filter(|r| !r.label).map(|r| r.addr).collect();
+    let spot = |app: &App, h: Hit| app.hits.iter().rev().find(|(_, x)| *x == h).map(|(r, _)| (r.x + 2, r.y)).unwrap();
+    let (x, y) = spot(&app, Hit::DisRow(rows[4]));
+    right_click(&mut app, x, y);
+    assert_eq!(context_labels(&app), vec![("Set breakpoint".into(), true), ("Run to here".into(), true), ("Show in memory".into(), true), ("Copy address".into(), true)]);
+    assert_eq!(app.dis_cursor, Some(rows[4]), "the row under the mouse is the cursor");
+    // it is drawn next to the mouse, and the row is lit
+    let s = lines_at(&mut app, 120, 40);
+    assert!(has(&s, "Set breakpoint") && has(&s, "Copy address"), "{s}");
+    // keys: Down, Down, Enter is "Show in memory"
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.modal, Modal::None));
+    assert_eq!((app.mem_addr, app.focus), (rows[4] & !(app.mem_bpr as u64 - 1), Focus::Memory));
+    // a click on "Set breakpoint" sets one; the next right-click offers to remove it
+    lines_at(&mut app, 120, 40);
+    let (x, y) = spot(&app, Hit::DisRow(rows[4]));
+    right_click(&mut app, x, y);
+    lines_at(&mut app, 120, 40);
+    click_hit(&mut app, Hit::ContextItem(0));
+    assert!(matches!(app.modal, Modal::None));
+    wait(&mut app, "the breakpoint", |a| a.snap.as_ref().is_some_and(|s| s.breakpoints == vec![rows[4]]));
+    lines_at(&mut app, 120, 40);
+    right_click(&mut app, x, y);
+    assert_eq!(context_labels(&app)[0].0, "Remove breakpoint");
+    // Run to here runs there
+    press(&mut app, KeyCode::Esc);
+    let (x, y) = spot(&app, Hit::DisRow(rows[2]));
+    right_click(&mut app, x, y);
+    lines_at(&mut app, 120, 40);
+    click_hit(&mut app, Hit::ContextItem(1));
+    wait(&mut app, "the stop", |a| a.snap.as_ref().is_some_and(|s| s.state == RunState::Paused && s.pc == rows[2]));
+    // Copy address
+    lines_at(&mut app, 120, 40);
+    right_click(&mut app, x, y);
+    lines_at(&mut app, 120, 40);
+    click_hit(&mut app, Hit::ContextItem(3));
+    assert_eq!(app.clipboard.as_deref(), Some(format!("{:#x}", rows[2]).as_str()));
+    // a click anywhere else only closes the menu
+    right_click(&mut app, x, y);
+    lines_at(&mut app, 120, 40);
+    click_at(&mut app, 2, 20);
+    assert!(matches!(app.modal, Modal::None));
+    assert!(app.snap.as_ref().unwrap().breakpoints == vec![rows[4]], "it did not also click through");
+    // a right-click on nothing opens nothing
+    right_click(&mut app, 0, 0);
+    assert!(matches!(app.modal, Modal::None));
+}
+
+#[test]
+fn right_clicking_the_console_copies_clears_and_the_menu_stays_on_screen_and_skips_what_is_off() {
+    let mut app = app_with_scrollback("context-console", 30);
+    let r = app.console_inner;
+    right_click(&mut app, r.x + 3, r.y + 3);
+    assert_eq!(context_labels(&app), vec![("Copy selection".into(), false), ("Copy console text".into(), true), ("Clear console".into(), true)]);
+    assert!(matches!(&app.modal, Modal::Context(c) if c.sel == 1), "the first thing that can be done is lit");
+    // Up skips the item that cannot be used
+    press(&mut app, KeyCode::Up);
+    assert!(matches!(&app.modal, Modal::Context(c) if c.sel == 2));
+    // clicking an item that cannot be used does nothing and keeps the menu
+    lines_at(&mut app, 120, 40);
+    click_hit(&mut app, Hit::ContextItem(0));
+    assert!(matches!(app.modal, Modal::Context(_)));
+    // with a selection it is on
+    press(&mut app, KeyCode::Esc);
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), r.x + 6, r.y);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), r.x + 6, r.y);
+    app.clipboard = None;
+    right_click(&mut app, r.x + 3, r.y + 3);
+    assert_eq!(context_labels(&app)[0], ("Copy selection".to_string(), true));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.clipboard.is_some());
+    // Clear console
+    right_click(&mut app, r.x + 3, r.y + 3);
+    lines_at(&mut app, 120, 40);
+    click_hit(&mut app, Hit::ContextItem(2));
+    assert_eq!(app.console.text(), "");
+    // at the very corner of the screen it is drawn whole
+    for (w, h) in [(120, 40), (60, 12), (30, 6)] {
+        lines_at(&mut app, w, h);
+        right_click(&mut app, w - 1, h - 1);
+        if matches!(app.modal, Modal::Context(_)) {
+            lines_at(&mut app, w, h);
+            press(&mut app, KeyCode::Esc);
+        }
+    }
+    // while the machine runs, "Run to here" is greyed
+    let dir = tmp("context-running");
+    let mut app = app_with(&dir, true);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    lines_at(&mut app, 120, 40);
+    let (x, y) = app.hits.iter().rev().find_map(|(r, h)| matches!(h, Hit::DisRow(_)).then_some((r.x + 2, r.y))).unwrap();
+    right_click(&mut app, x, y);
+    assert!(!context_labels(&app)[1].1, "{:?}", context_labels(&app));
 }

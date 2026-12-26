@@ -2,7 +2,7 @@
 //! hits is always what is on the screen.
 
 use super::console;
-use super::app::{mnemonics, prv_name, App, Confirm, Palette, PaletteItem, Focus, Hit, Layout as Lay, Lower, Message, Modal, Prompt, MENUS};
+use super::app::{mnemonics, prv_name, App, Confirm, Context, Palette, PaletteItem, Focus, Hit, Layout as Lay, Lower, Message, Modal, Prompt, MENUS};
 use super::input;
 use super::machine::{Fb, RunState};
 use super::picker::Picker;
@@ -75,6 +75,7 @@ fn rect_in(r: Rect, x: u16, y: u16, w: u16) -> Rect {
 pub fn draw(f: &mut Frame, app: &mut App) {
     let mut hits: Hits = Vec::new();
     let area = f.area();
+    app.sync_theme();
     let th = app.theme;
     let [bar, main, status, hint] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).areas(area);
     app.console_inner = Rect::default();
@@ -116,6 +117,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Modal::Confirm(c) => {
             draw_confirm(f, &th, area, &c, &mut hits);
             Modal::Confirm(c)
+        }
+        Modal::Context(c) => {
+            draw_context(f, &th, area, &c, &mut hits);
+            Modal::Context(c)
         }
         Modal::Palette(mut p) => {
             let items = app.palette_items(&p.text);
@@ -280,6 +285,7 @@ fn hints(app: &App) -> (Vec<Chip>, Vec<Chip>) {
         Modal::Message(m) if m.lines.len() > m.rows => (vec![("Up/Down", "Scroll"), ("PgUp/PgDn", "Page"), ("Esc", "Close")], vec![]),
         Modal::Message(_) => (vec![("Enter", "Close")], vec![]),
         Modal::Confirm(c) => (vec![("Y", c.yes), ("N", "Cancel"), ("Tab", "Switch")], vec![]),
+        Modal::Context(_) => (vec![("Enter", "Do it"), ("Up/Down", "Choose"), ("Esc", "Close")], vec![]),
         Modal::Palette(_) => (vec![("Enter", "Run"), ("Up/Down", "Choose"), ("Esc", "Close")], vec![]),
         Modal::None if app.menu.is_some() => (vec![("Left/Right", "Menu"), ("Up/Down", "Item"), ("Enter", "Pick"), ("Esc", "Close")], vec![]),
         Modal::None if app.snap.is_none() => {
@@ -430,6 +436,8 @@ const WIDE: u16 = 84;
 
 fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
     let th = app.theme;
+    app.debug_area = area;
+    app.right_area = Rect::default();
     let wide = area.width >= WIDE;
     // zoomed: the focused pane alone. Narrow, the memory pane has no other place to be seen.
     if app.zoom || (!wide && app.focus == Focus::Memory) {
@@ -446,7 +454,8 @@ fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         return;
     }
     let (left, right) = if wide {
-        let [l, r] = Layout::horizontal([Constraint::Min(30), Constraint::Length((area.width / 3).clamp(46, 80))]).areas(area);
+        let want = app.col_w.unwrap_or((area.width / 3).clamp(46, 80)).clamp(30, area.width.saturating_sub(30).max(30));
+        let [l, r] = Layout::horizontal([Constraint::Min(30), Constraint::Length(want)]).areas(area);
         (l, Some(r))
     } else {
         (area, None)
@@ -468,7 +477,8 @@ fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         f.render_widget(Paragraph::new(fit(note, nw as usize)).style(th.dim), Rect::new(dis.right() - nw - 2, dis.bottom() - 1, nw, 1));
     }
     if let Some(right) = right {
-        let regs_h = (area.height * 55 / 100).clamp(8, 20);
+        app.right_area = right;
+        let regs_h = app.regs_h.unwrap_or((area.height * 55 / 100).clamp(8, 20)).min(right.height.saturating_sub(4)).max(1);
         let [regs, lower] = Layout::vertical([Constraint::Length(regs_h), Constraint::Min(3)]).areas(right);
         draw_regs(f, app, regs, hits);
         match app.lower {
@@ -476,6 +486,14 @@ fn draw_debugger(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
             Lower::Screen => draw_screen(f, app, lower, hits, Hit::LowerPane),
             Lower::Csrs => draw_csrs(f, app, lower, hits),
             Lower::Breaks => draw_breaks(f, app, lower, hits),
+        }
+        // the borders are handles: the left edge of the column, and the bottom of the registers
+        if right.width > 2 {
+            let edge = right.x.saturating_sub(1).max(area.x);
+            hits.push((Rect::new(edge, right.y, right.x + 1 - edge, right.height), Hit::ColSplitter));
+            if regs.height > 2 {
+                hits.push((Rect::new(right.x + 1, regs.bottom() - 1, right.width - 1, 1), Hit::RegsSplitter));
+            }
         }
     }
 }
@@ -507,6 +525,7 @@ fn draw_console(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
         }
     }
     let (rows, cursor) = app.console.view(h, app.console_scroll);
+    let start = app.console.view_start(h, app.console_scroll);
     let lines: Vec<Line> = rows
         .iter()
         .enumerate()
@@ -519,7 +538,7 @@ fn draw_console(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Hits) {
                 if at == Some(x) {
                     style = style.add_modifier(Modifier::REVERSED);
                 }
-                if app.is_selected(i, x) {
+                if app.is_selected(start + i, x) {
                     style = style.add_modifier(Modifier::REVERSED).add_modifier(Modifier::UNDERLINED);
                 }
                 if style != run_style && !run.is_empty() {
@@ -1112,6 +1131,33 @@ fn draw_message(f: &mut Frame, th: &Theme, area: Rect, m: &mut Message, hits: &m
         f.render_widget(Paragraph::new(more).style(th.dim), Rect::new(inner.x, by, inner.width.saturating_sub(8), 1));
     }
     button(f, th, hits, Rect::new(inner.right().saturating_sub(6), by, 6, 1), "OK", Hit::MsgOk, true);
+}
+
+/// The right-click menu: next to where the mouse was, moved in if it would run off the screen.
+fn draw_context(f: &mut Frame, th: &Theme, area: Rect, c: &Context, hits: &mut Hits) {
+    let label_w = c.items.iter().map(|i| i.0.chars().count()).max().unwrap_or(0);
+    let w = ((label_w + 4) as u16 + 2).min(area.width);
+    let h = (c.items.len() as u16 + 2).min(area.height);
+    let r = Rect::new(c.x.min(area.right().saturating_sub(w)).max(area.x), c.y.min(area.bottom().saturating_sub(h)).max(area.y), w, h);
+    f.render_widget(Clear, r);
+    let block = Block::bordered().style(th.bar).border_style(th.bar);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    for (i, (label, _, usable)) in c.items.iter().enumerate() {
+        let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+        if row.bottom() > inner.bottom() {
+            break;
+        }
+        let style = if !usable {
+            th.bar_off
+        } else if i == c.sel {
+            th.bar_lit
+        } else {
+            th.bar
+        };
+        f.render_widget(Paragraph::new(fit(&format!("  {label} "), inner.width as usize)).style(style), row);
+        hits.push((row, Hit::ContextItem(i)));
+    }
 }
 
 fn draw_palette(f: &mut Frame, th: &Theme, area: Rect, p: &mut Palette, items: &[PaletteItem], hits: &mut Hits) {

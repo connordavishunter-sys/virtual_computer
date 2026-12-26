@@ -397,7 +397,7 @@ impl Field {
             Field::Wav => "Write the sound device's output to a 16-bit mono WAV file. Restarts the machine.",
             Field::Autorun => "Start running as soon as a program is loaded, instead of paused at its first instruction.",
             Field::Snapshot => "The file the Save and Load snapshot commands offer first.",
-            Field::Theme => "auto, dark, light, contrast (bold, for hard-to-read screens) or mono (no colour at all). auto is mono when NO_COLOR is set.",
+            Field::Theme => "auto, dark, light, contrast (bold, for hard-to-read screens), mono (no colour) or custom (the file `theme` next to this settings file). Shown as you choose; auto is mono when NO_COLOR is set.",
         }
     }
 

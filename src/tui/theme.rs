@@ -7,9 +7,14 @@
 //! palettes it is the background), so the dim style is a grey from the 256-colour cube instead.
 
 use ratatui::style::{Color, Modifier, Style};
+use std::path::Path;
+use std::str::FromStr;
 
 /// The names a theme can be chosen by (`auto` is `dark`, or `mono` when `NO_COLOR` is set).
-pub const THEMES: [&str; 5] = ["auto", "dark", "light", "contrast", "mono"];
+pub const THEMES: [&str; 6] = ["auto", "dark", "light", "contrast", "mono", "custom"];
+
+/// The name the file of a `custom` theme has, next to the settings file.
+pub const CUSTOM_FILE: &str = "theme";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
@@ -83,6 +88,88 @@ impl Theme {
         let i = THEMES.iter().position(|t| *t == name).unwrap_or(0);
         let n = THEMES.len();
         THEMES[if forward { (i + 1) % n } else { (i + n - 1) % n }]
+    }
+
+    /// The theme a setting stands for. `custom` reads the file `path` (see `from_text`).
+    pub fn resolve(name: &str, path: Option<&Path>) -> Result<Theme, String> {
+        if name != "custom" {
+            return Ok(Theme::named(name));
+        }
+        let path = path.ok_or("no place to keep a theme file")?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("custom theme {}: {e}", path.display()))?;
+        Theme::from_text(&text).map_err(|e| format!("custom theme {}: {e}", path.display()))
+    }
+
+    /// A theme from text: one `name = style` per line, `#` for comments. `base = dark` (or light, contrast,
+    /// mono) starts from one of the built-in themes, and should come first; the default base is `dark`.
+    /// A style is a colour (a name like `cyan` or `lightred`, a number 0-255, or `#rrggbb`), then
+    /// optionally `on` and a background, then any of bold, dim, italic, underline, reverse. For example:
+    /// `border_focus = #ff8800 bold` or `bar = black on gray`.
+    pub fn from_text(text: &str) -> Result<Theme, String> {
+        let mut t = Theme::dark();
+        for (n, line) in text.lines().enumerate() {
+            let line = strip_comment(line);
+            if line.is_empty() {
+                continue;
+            }
+            let at = |e: String| format!("line {}: {e}", n + 1);
+            let (name, value) = line.split_once('=').ok_or_else(|| at(format!("expected `name = style`, found `{line}`")))?;
+            let (name, value) = (name.trim(), value.trim());
+            if name == "base" {
+                t = match value {
+                    "dark" | "light" | "contrast" | "mono" => Theme::named(value),
+                    _ => return Err(at(format!("base is dark, light, contrast or mono, not `{value}`"))),
+                };
+                continue;
+            }
+            let style = parse_style(value).map_err(at)?;
+            *t.style_mut(name).ok_or_else(|| at(format!("no style called `{name}` (try {})", Theme::style_names().join(", "))))? = style;
+        }
+        Ok(t)
+    }
+
+    /// The style names a theme file can set.
+    pub fn style_names() -> Vec<&'static str> {
+        let mut t = Theme::dark();
+        let mut v = Vec::new();
+        for n in STYLE_NAMES {
+            if t.style_mut(n).is_some() {
+                v.push(n);
+            }
+        }
+        v
+    }
+
+    fn style_mut(&mut self, name: &str) -> Option<&mut Style> {
+        Some(match name {
+            "bar" => &mut self.bar,
+            "bar_lit" => &mut self.bar_lit,
+            "bar_off" => &mut self.bar_off,
+            "dim" => &mut self.dim,
+            "err" => &mut self.err,
+            "warn" => &mut self.warn,
+            "border" => &mut self.border,
+            "border_focus" => &mut self.border_focus,
+            "title_focus" => &mut self.title_focus,
+            "dialog" => &mut self.dialog,
+            "accent" => &mut self.accent,
+            "changed" => &mut self.changed,
+            "zero" => &mut self.zero,
+            "pc" => &mut self.pc,
+            "pc_fault" => &mut self.pc_fault,
+            "label" => &mut self.label,
+            "bp" => &mut self.bp,
+            "mnemonic" => &mut self.mnemonic,
+            "reg" => &mut self.reg,
+            "imm" => &mut self.imm,
+            "target" => &mut self.target,
+            "hint_label" => &mut self.hint_label,
+            "paused" => &mut self.pill[0],
+            "running" => &mut self.pill[1],
+            "exited" => &mut self.pill[2],
+            "faulted" => &mut self.pill[3],
+            _ => return None,
+        })
     }
 
     pub fn dark() -> Theme {
@@ -210,6 +297,49 @@ impl Theme {
     }
 }
 
+const STYLE_NAMES: [&str; 26] = [
+    "bar", "bar_lit", "bar_off", "dim", "err", "warn", "border", "border_focus", "title_focus", "dialog", "accent", "changed", "zero", "pc",
+    "pc_fault", "label", "bp", "mnemonic", "reg", "imm", "target", "hint_label", "paused", "running", "exited", "faulted",
+];
+
+/// The line without its comment. `#` starts one at the start of a line, or when whitespace or the end
+/// follows it (`dim = 244 # faint`); `#ff8800` is a colour.
+fn strip_comment(line: &str) -> &str {
+    let b = line.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        if c == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace()) && b.get(i + 1).is_none_or(|n| n.is_ascii_whitespace()) || c == b'#' && line[..i].trim().is_empty() {
+            return line[..i].trim();
+        }
+    }
+    line.trim()
+}
+
+/// `cyan`, `black on gray bold`, `#ff8800 underline`, `245 dim`.
+fn parse_style(text: &str) -> Result<Style, String> {
+    let mut style = Style::new();
+    let mut words = text.split_whitespace().peekable();
+    let colour = |w: &str| Color::from_str(w).map_err(|_| format!("`{w}` is not a colour (a name like cyan, a number 0-255 or #rrggbb)"));
+    let mut first = true;
+    while let Some(w) = words.next() {
+        match w {
+            "on" => {
+                let bg = words.next().ok_or("`on` needs a background colour")?;
+                style = style.bg(colour(bg)?);
+            }
+            "bold" => style = style.add_modifier(Modifier::BOLD),
+            "dim" => style = style.add_modifier(Modifier::DIM),
+            "italic" => style = style.add_modifier(Modifier::ITALIC),
+            "underline" => style = style.add_modifier(Modifier::UNDERLINED),
+            "reverse" => style = style.add_modifier(Modifier::REVERSED),
+            "none" if first => {}
+            _ if first => style = style.fg(colour(w)?),
+            _ => return Err(format!("`{w}` is not bold, dim, italic, underline, reverse or `on colour`")),
+        }
+        first = false;
+    }
+    Ok(style)
+}
+
 impl Default for Theme {
     fn default() -> Theme {
         Theme::named("auto")
@@ -231,8 +361,51 @@ mod tests {
         }
         assert_eq!(name, "auto", "it comes back round");
         assert_eq!(seen, THEMES);
-        assert_eq!(Theme::cycle("auto", false), "mono");
+        assert_eq!(Theme::cycle("auto", false), "custom");
         assert_eq!(Theme::named("nonsense"), Theme::named("auto"));
+    }
+
+    #[test]
+    fn a_theme_file_changes_named_styles_from_a_base() {
+        let t = Theme::from_text("# mine\nbase = light\nborder_focus = #ff8800 bold\nbar = black on gray\nzero = 244 dim # faint\npaused = white on red\n").unwrap();
+        assert_eq!(t.border_focus, Style::new().fg(Color::Rgb(255, 136, 0)).add_modifier(Modifier::BOLD));
+        assert_eq!(t.bar, Style::new().fg(Color::Black).bg(Color::Gray));
+        assert_eq!(t.zero, Style::new().fg(Color::Indexed(244)).add_modifier(Modifier::DIM));
+        assert_eq!(t.pill[0], Style::new().fg(Color::White).bg(Color::Red));
+        assert_eq!(t.reg, Theme::light().reg, "what is not set comes from the base");
+        assert_eq!(Theme::from_text("").unwrap(), Theme::dark());
+        assert_eq!(Theme::from_text("  \n# nothing\n").unwrap(), Theme::dark());
+    }
+
+    #[test]
+    fn a_bad_theme_file_says_which_line_and_what_is_wrong() {
+        let e = |t: &str| Theme::from_text(t).unwrap_err();
+        assert!(e("dim = cyan\nbogus = red").contains("line 2") && e("bogus = red").contains("no style called `bogus`"));
+        assert!(e("dim = notacolour").contains("not a colour"));
+        assert!(e("dim = cyan sparkly").contains("sparkly"));
+        assert!(e("dim cyan").contains("expected"));
+        assert!(e("base = purple").contains("base is"));
+        assert!(e("dim = cyan on").contains("`on` needs"));
+        // every name that is listed can be set
+        for n in Theme::style_names() {
+            Theme::from_text(&format!("{n} = red")).unwrap();
+        }
+        assert_eq!(Theme::style_names().len(), 26);
+    }
+
+    #[test]
+    fn a_custom_theme_comes_from_its_file() {
+        let dir = std::env::temp_dir().join(format!("pebble-theme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CUSTOM_FILE);
+        assert!(Theme::resolve("custom", Some(&file)).unwrap_err().contains("custom theme"), "no file");
+        std::fs::write(&file, "dim = green\n").unwrap();
+        assert_eq!(Theme::resolve("custom", Some(&file)).unwrap().dim, Style::new().fg(Color::Green));
+        assert_eq!(Theme::resolve("light", Some(&file)).unwrap(), Theme::light(), "other names ignore the file");
+        std::fs::write(&file, "dim = nope\n").unwrap();
+        assert!(Theme::resolve("custom", Some(&file)).unwrap_err().contains("line 1"));
+        assert!(Theme::resolve("custom", None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

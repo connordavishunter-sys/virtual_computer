@@ -309,6 +309,28 @@ impl Console {
         out.join("\n")
     }
 
+    /// Where `view(height, offset)` starts, counting rows from the oldest one kept.
+    pub fn view_start(&self, height: usize, offset: usize) -> usize {
+        let sb = if self.main_screen.is_some() { 0 } else { self.scrollback.len() };
+        let end = (sb + self.screen.len()).saturating_sub(offset.min(sb));
+        end.saturating_sub(height)
+    }
+
+    /// A row by its place counting from the oldest row kept (the numbering `view_start` uses).
+    pub fn line_at(&self, i: usize) -> Option<&Line> {
+        let sb = if self.main_screen.is_some() { 0 } else { self.scrollback.len() };
+        if i < sb {
+            self.scrollback.get(i)
+        } else {
+            self.screen.get(i - sb)
+        }
+    }
+
+    /// How many rows there are to see, scrolled-back ones included.
+    pub fn line_count(&self) -> usize {
+        (if self.main_screen.is_some() { 0 } else { self.scrollback.len() }) + self.screen.len()
+    }
+
     /// `height` rows ending `offset` rows above the bottom of the screen (0 is the live screen), and the
     /// cursor's (row, column) in them when it is visible there.
     pub fn view(&self, height: usize, offset: usize) -> (Vec<&Line>, Option<(usize, usize)>) {

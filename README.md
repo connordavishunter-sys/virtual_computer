@@ -186,8 +186,12 @@ or the keyboard.
   Ctrl-W, Ctrl-U, Ctrl-K, and Ctrl-Left/Right by word. Status messages fade after a few seconds; errors are red.
 - **Power**: Alt-P opens a command palette (type `mstp` for Machine > Step; it lists only what can be done now).
   Menus underline the letter that picks an item. In dialogs Tab goes on to the OK and Cancel buttons, and Enter
-  presses the one that is lit. Drag over console text to select it (it is copied through the terminal, OSC 52);
-  double-click takes a word. Drag the border under the console to resize it, double-click it to reset. Click an
+  presses the one that is lit. Drag over console text to select it (it is copied through the terminal, OSC 52;
+  Alt-C or Edit > Copy selection copies it again); the selection stays on its text when you scroll, and dragging
+  past the top or bottom edge scrolls. Double-click takes a word, triple-click a row. Drag the border under the
+  console, the left edge of the right-hand column, or the bottom of the registers to resize them; double-click a
+  border to reset it. Right-click an instruction (set or remove a breakpoint, run to it, show it in memory, copy
+  its address), a breakpoint in the list, or the console (copy, clear) for a menu. Click an
   instruction in the disassembly and press `u` (Machine > Run to cursor) to run to it; View > Breakpoint list shows
   every breakpoint (click one to see it, click its × to remove it). Step counts above 10,000 are shortened (`1.2M`).
 - **Looks**: the pane that has the keyboard has a heavy border as well as a colour. The disassembly colours mnemonics,
@@ -195,7 +199,15 @@ or the keyboard.
   the display is averaged down to fit the pane (or enlarged by whole times when it is small), and the title says by how
   much. The welcome screen lists the last programs opened (`1` to `9`, or click) and a button for the kernel in the
   settings (`b`). File > Settings > Colours picks `auto`, `dark`, `light`, `contrast` (bold, for hard-to-read screens) or
-  `mono` (no colour at all; `auto` is `mono` when `NO_COLOR` is set). The settings dialog is grouped, marks with ↻ what
+  `mono` (no colour at all; `auto` is `mono` when `NO_COLOR` is set) or `custom`. A choice shows at once behind
+  the dialog, and Cancel puts the old colours back. `custom` reads the file `theme` next to the settings file:
+  `name = style` lines, `#` for comments, and `base = dark` (or light, contrast, mono) to start from one of the
+  built-in themes. A style is a colour (a name like `cyan` or `lightred`, a number 0-255 or `#rrggbb`), then
+  optionally `on` and a background colour, then any of `bold dim italic underline reverse`, as in
+  `border_focus = #ff8800 bold` or `bar = black on gray`. The names are `bar bar_lit bar_off dim err warn border
+  border_focus title_focus dialog accent changed zero pc pc_fault label bp mnemonic reg imm target hint_label`
+  and `paused running exited faulted` for the status pill. A mistake is reported with its line number, and the
+  dark colours are used until it is fixed (press OK in the settings dialog to read the file again). The settings dialog is grouped, marks with ↻ what
   restarts the machine, and Tab skips the fields that do not apply.
 - The machine runs on its own thread, so a program that spins or sleeps in `wfi` never freezes the interface.
   The code is in `src/tui/` (`app` state and input, `ui` drawing, `machine` the worker, `picker`, `settings`, `input` line editing, `theme` the colours).
