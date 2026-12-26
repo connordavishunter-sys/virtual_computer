@@ -1343,7 +1343,7 @@ pub struct Framebuffer<'a> {
 
 /// The first seven bytes of a snapshot; the eighth is the format version.
 const SNAP_MAGIC: &[u8; 7] = b"VCSNAP\0";
-const SNAP_VERSION: u8 = 4;
+const SNAP_VERSION: u8 = 5;
 
 struct Reader<'a>(&'a [u8]);
 
@@ -1430,6 +1430,7 @@ impl Cpu {
         b.plic.priority.iter().for_each(|v| put(*v as u64));
         b.plic.enable.iter().chain(b.plic.threshold.iter()).for_each(|v| put(*v as u64));
         put(b.plic.claimed as u64);
+        b.virtio.to_words().iter().for_each(|w| put(*w));
         let mut out = SNAP_MAGIC.to_vec();
         out.push(SNAP_VERSION);
         out.append(&mut o);
@@ -1494,6 +1495,10 @@ impl Cpu {
             *x = r.u64()? as u32;
         }
         plic.claimed = r.u64()? as u32;
+        let mut virtio = [0u64; crate::virtio::WORDS];
+        for x in virtio.iter_mut() {
+            *x = r.u64()?;
+        }
         let mut chunks = Vec::new();
         let mut covered = 0usize;
         while covered < ram {
@@ -1558,6 +1563,7 @@ impl Cpu {
         b.mtimecmp = mtimecmp;
         b.msip = msip;
         b.plic = plic;
+        b.virtio = crate::virtio::VirtioBlk::from_words(virtio);
         // sound is not part of a snapshot: whatever was playing stops
         b.audio.reset();
         b.audio_status = 0;

@@ -19,3 +19,4 @@ pub mod term;
 pub mod tui;
 pub mod uart;
 pub mod util;
+pub mod virtio;

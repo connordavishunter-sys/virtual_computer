@@ -46,12 +46,13 @@ program that never installed a handler fails loudly instead of running off into 
 |---|---|
 | `0x0010_0000` | power-off device (`TEST_BASE`, the same as QEMU's `virt` test device): see below |
 | `0x0200_0000` | CLINT: `msip` +0, `mtimecmp` +0x4000, `mtime` +0xBFF8 |
-| `0x0C00_0000` | PLIC: source 1 = PIT, source 2 = keyboard, source 3 = sound stream, source 10 = UART. Contexts 0 (M) and 1 (S). Priority at 0, pending at 0x1000, enable at 0x2000 + 0x80 per context, threshold/claim at 0x200000 + 0x1000 per context |
+| `0x0C00_0000` | PLIC: source 1 = PIT, source 2 = keyboard, source 3 = sound stream, source 8 = virtio block, source 10 = UART. Contexts 0 (M) and 1 (S). Priority at 0, pending at 0x1000, enable at 0x2000 + 0x80 per context, threshold/claim at 0x200000 + 0x1000 per context |
 | `0x1000_0000` | the 16550 UART (`UART_BASE`, 0x100 bytes): see below |
+| `0x1000_1000` | the virtio-mmio block device (`VIRTIO_BASE`, 0x1000 bytes): see below |
 | `0x1100_0000` | the Pebble device window (`DEV_BASE`, 0x200 bytes) |
 | `0x8000_0000` | RAM |
 
-The same layout as QEMU's `virt` machine for the power-off device, CLINT, PLIC, UART and RAM, so software
+The same layout as QEMU's `virt` machine for the power-off device, CLINT, PLIC, UART, the first virtio slot and RAM, so software
 written for it (OpenSBI, a kernel) finds them where it expects.
 
 ### The serial console (16550 UART)
@@ -78,6 +79,31 @@ A 32-bit write to `0x10_0000` stops the machine, as on QEMU's `virt`: `0x5555` i
 `0x3333` is failure (status 1, or the value in the upper 16 bits), and `0x7777` (reset) is ignored, since Pebble
 does not reboot. A kernel finds it as `syscon-poweroff` in the device tree; OpenSBI uses it for the SBI
 system-reset call. Bare-metal programs can still use `SYS_EXIT` below.
+
+### The virtio block device
+
+The disk attached with `--disk` (or File > Attach disk) is also a standard **virtio-mmio block device** at
+`0x1000_1000`, on PLIC source 8, described in the device tree as `virtio_mmio@10001000`. A kernel with
+`CONFIG_VIRTIO_MMIO` and `CONFIG_VIRTIO_BLK` (both in `linux/config.fragment`) finds it by itself and gets `/dev/vda`:
+a root file system that survives the machine stopping, or a disk to mount.
+
+It is the modern (version 2) transport with one split virtqueue of up to 256 descriptors. The features are
+`VIRTIO_F_VERSION_1`, `SEG_MAX`, `BLK_SIZE` (512) and `FLUSH`; there are no indirect descriptors and no event index.
+Requests (read, write, flush, get-id) are carried out as the guest writes the queue's notify register, before that
+store finishes, so there is no busy state to wait for: the used ring is filled in, the interrupt line goes high, and
+the guest acknowledges it through `InterruptACK`. Registers are 32-bit and aligned; the configuration space (capacity,
+block size) reads at any width. A request the disk cannot satisfy (past the end, not a whole number of sectors, an
+unknown type) completes with `IOERR` or `UNSUPP` and changes nothing. A chain the device cannot follow (a loop, a buffer
+outside RAM, an indirect descriptor) sets `DEVICE_NEEDS_RESET` and raises a configuration-change interrupt. With no disk
+attached the device id reads 0, which a kernel takes to mean there is nothing there.
+
+It is the same disk as `DISK_CMD`: the two see the same bytes, and a guest should use one or the other. The device's
+registers and queue are part of a snapshot (the disk contents still are not).
+
+```
+mke2fs -t ext2 -d rootdir disk.img 64M                 # an ext2 image from a directory, no root needed
+pebble boot Image --disk disk.img --append "console=ttyS0 root=/dev/vda rw"
+```
 
 ### The device window
 
@@ -235,7 +261,7 @@ it, `--audio`, `--volume N`, `--wav FILE`, `--max-steps N`, `--steps-timer N`, `
 **Snapshots** hold the registers, CSRs, privilege mode, devices' registers and all of RAM, stored
 compactly (runs of zeros cost almost nothing). Pending keyboard input, what the console already
 printed, the contents of an attached disk and the sound device's queues and registers are not included. The format
-starts with `VCSNAP\0` and a version (now 4, which added the UART's registers); older snapshots are not read.
+starts with `VCSNAP\0` and a version (now 5, which added the virtio block device's registers and queue; 4 added the UART's); older snapshots are not read.
 
 ## Writing programs
 
@@ -275,8 +301,8 @@ pebble boot KERNEL [--initrd FILE] [--append "args"] [--firmware FILE] [--ram SI
   info block.
 - `pebble dtb out.dtb` writes the tree; `dtc -I dtb -O dts out.dtb` shows it. It describes the memory, one hart
   (`rv64imac_zicsr_zifencei`, Sv39, 10 MHz timebase), the CLINT, the PLIC, the `ns16550a`, the power-off device and
-  the command line and initrd under `/chosen`. Pebble's own devices (disk, display, sound) are not in it: no kernel
-  has a driver for them yet.
+  the command line and initrd under `/chosen`, and the virtio block device (below). Pebble's own devices (the
+  disk command register, display, sound) are not in it: no kernel has a driver for them.
 
 ### Linux
 
@@ -291,9 +317,14 @@ pebble boot /tmp/pebble-linux/Image --initrd /tmp/pebble-linux/initramfs.cpio
 ```
 
 `linux/config.fragment` is what is added to `make tinyconfig` (64-bit RISC-V, no FPU or SMP, the 16550 console,
-an initramfs, `#!` scripts, the syscon power-off), and `linux/init.c` is the tiny `/init` in `initramfs.cpio`: it uses
+an initramfs, the virtio block driver with ext2/3/4, `#!` scripts, the syscon power-off), and `linux/init.c` is the tiny `/init` in `initramfs.cpio`: it uses
 system calls only, no C library. It prints what the kernel reports (`/proc/cpuinfo`, `/proc/meminfo`, `/proc/interrupts`),
 times a 20 ms sleep, echoes lines typed on the console until you type `exit`, and powers off. It boots in under a second.
+
+**A disk.** With the virtio block driver in the kernel, `--disk FILE` gives Linux a `/dev/vda`, and the root file system
+can live on it instead of in an initramfs (see "The virtio block device" above for making an ext2 image). A kernel built
+before the driver was added in `linux/config.fragment` needs rebuilding (run `linux/build.sh` again into a fresh output
+directory) before it can see the disk.
 
 **BusyBox, CoreMark and a clock speed.** `build.sh` also makes `rootfs.cpio`, a real root file system, with
 [linux/userland.sh](linux/userland.sh) (you can run that on its own: `linux/userland.sh LINUX_SOURCE_DIR OUT_DIR`).
@@ -400,12 +431,15 @@ draws it into a test buffer: the menus, the file picker, the settings, breakpoin
 at ten terminal sizes, random keys and clicks, and (where util-linux's `script` exists) the real program on a
 pseudo-terminal, checking that it takes the screen and the mouse and gives them back.
 
+`tests/virtio.rs` drives the virtio block device from the host the way a kernel's driver does (the handshake, reads, writes, scattered buffers, every error path, the interrupt through the PLIC, a snapshot in the middle).
 `tests/boot.rs` covers the UART (every register, both interrupts through the PLIC, snapshots), the power-off device,
 the device tree (decompiled with `dtc` when it is installed), the boot loader, and real boots: OpenSBI starting
 `tests/sbi/bin/payload.elf` and its transcript (skipped when no OpenSBI firmware is installed), and Linux, when
 `PEBBLE_LINUX` names a directory holding `Image` and `initramfs.cpio` (from `linux/build.sh`): the test checks the
 kernel's messages, a line typed on the console and the power-off; and, when `rootfs.cpio` is there too, BusyBox: a shell
-session that runs `awk`, `mhz` and CoreMark and checks CoreMark's checksums.
+session that runs `awk`, `mhz` and CoreMark and checks CoreMark's checksums, and (if the kernel was built with
+`CONFIG_VIRTIO_BLK`; it skips otherwise) the disk: the guest reads a sector the host wrote, writes one back, and the host checks
+the image afterwards.
 
 The rest: `tests/rv_basic.rs` (instruction edge cases, the disassembler, the CLI), `tests/devices.rs`
 (UART output, keyboard, disk, sound, timer, PIT/PLIC interrupts, snapshots, ELF loading), `tests/audio.rs`
@@ -419,8 +453,8 @@ debugger and TUI (the new terminal interface above replaces its debugger), a mon
 assembly, are kept in [legacy/](legacy/) (with their old README and tests) and are **not built**. The
 devices kept their registers so that these can be ported. Next steps, roughly in order:
 
-1. A **disk the kernel can use** (the root file system is an initramfs for now, and is gone when the machine stops).
-2. Describing the disk, display and sound in the device tree, with drivers for them (a virtio-mmio disk would let
-   Linux use `--disk` without a custom driver).
+1. Describing the display and sound in the device tree, with drivers for them (the disk now has one: it is a
+   virtio-mmio block device, see above).
+2. A virtio-net device, so that the Linux guest can reach a network.
 3. A RISC-V assembler and the monitor and Forth ported to it; the guest file-system library.
 4. Boot mode in the terminal interface (today it is `pebble boot` on the command line).

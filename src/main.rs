@@ -35,7 +35,8 @@ RUN OPTIONS:
   --ram SIZE         RAM size, e.g. 64K, 16M, 1G (default 16M)
   --trace, -t        print every executed instruction and every trap (stderr)
   --input FILE       feed the guest keyboard from FILE instead of stdin
-  --disk FILE        attach FILE as the guest's disk (512-byte sectors; changes are written to it)
+  --disk FILE        attach FILE as the guest's disk (512-byte sectors; changes are written to it). Linux sees it
+                     as /dev/vda (a virtio block device); bare-metal programs use the DISK_CMD register
   --disk-size SIZE   create FILE with this size if it does not exist (e.g. 64K, 10M); if it does
                      exist the size must match
   --audio            play the sound live: straight to ALSA (PipeWire and PulseAudio answer to it), else

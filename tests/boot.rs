@@ -367,6 +367,10 @@ fn the_machine_tree_describes_the_devices_where_they_are() {
         "compatible = \"ns16550a\"",
         "reg = <0x00 0x10000000 0x00 0x100>",
         "interrupts = <0x0a>",
+        "virtio_mmio@10001000",
+        "compatible = \"virtio,mmio\"",
+        "reg = <0x00 0x10001000 0x00 0x1000>",
+        "interrupts = <0x08>",
         "compatible = \"sifive,test1\", \"sifive,test0\", \"syscon\"",
         "compatible = \"syscon-poweroff\"",
         "value = <0x5555>",
@@ -388,6 +392,8 @@ fn the_tree_agrees_with_the_platform_constants() {
         assert!(text.contains(&format!("clint@{CLINT_BASE:x}")));
         assert!(text.contains(&format!("plic@{PLIC_BASE:x}")));
         assert!(text.contains(&format!("test@{TEST_BASE:x}")));
+        assert!(text.contains(&format!("virtio_mmio@{VIRTIO_BASE:x}")));
+        assert!(text.contains(&format!("interrupts = <{IRQ_VIRTIO:#04x}>")));
     }
 }
 
@@ -733,4 +739,62 @@ fn linux_boots_busybox_and_runs_mhz_and_coremark() {
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
+}
+
+#[test]
+fn linux_finds_the_virtio_disk_reads_what_the_host_wrote_and_writes_back() {
+    // needs a kernel built with CONFIG_VIRTIO_BLK (linux/config.fragment has it) and rootfs.cpio
+    let Some(dir) = std::env::var_os("PEBBLE_LINUX") else {
+        eprintln!("PEBBLE_LINUX is not set: skipping the Linux disk boot");
+        return;
+    };
+    let dir = Path::new(&dir);
+    let Ok(rootfs) = std::fs::read(dir.join("rootfs.cpio")) else {
+        eprintln!("no rootfs.cpio in PEBBLE_LINUX: skipping the Linux disk boot");
+        return;
+    };
+    let image = std::fs::read(dir.join("Image")).unwrap();
+    if !image.windows(10).any(|w| w == b"virtio_blk") {
+        eprintln!("this kernel has no virtio_blk driver (rebuild it with the current linux/config.fragment): skipping the Linux disk boot");
+        return;
+    }
+    let Some(firmware) = firmware() else { return };
+
+    // a 1 MiB disk: a known pattern, with a message from the host in sector 2
+    let path = std::env::temp_dir().join(format!("pebble-virtio-linux-{}.img", std::process::id()));
+    let mut bytes: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
+    bytes[2 * 512..2 * 512 + 15].copy_from_slice(b"HOST-WROTE-THIS");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let out = Buf::default();
+    // sector 2 is read through the driver; a message is written into sector 7 (a partial block, so
+    // the kernel reads the rest of it first); then the interrupt count shows the driver used them
+    let script = "\n\ncat /sys/block/vda/size\n\
+                  dd if=/dev/vda bs=512 skip=2 count=1 2>/dev/null | head -c 15; echo\n\
+                  printf GUEST-WROTE-THIS | dd of=/dev/vda bs=512 seek=7 conv=notrunc 2>/dev/null\n\
+                  sync\n\
+                  grep virtio0 /proc/interrupts\n\
+                  poweroff -f\n";
+    let keys = Typed { text: script.as_bytes().to_vec(), at: 0, after: Duration::from_secs(4), waited: false };
+    let mut cpu = Cpu::new(128 << 20, Box::new(keys), Box::new(out.clone()));
+    cpu.attach_disk(Box::new(pebble::disk::FileDisk::open(path.to_str().unwrap()).unwrap()));
+    boot::load(&mut cpu, &BootImage { firmware: &firmware, kernel: &image, initrd: Some(&rootfs), bootargs: "console=ttyS0 earlycon" }).unwrap();
+    let r = cpu.run(8_000_000_000);
+    cpu.flush();
+    let text = out.text();
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(r, Ok(0), "{text}");
+    for want in [
+        "virtio_blk virtio0: [vda] 2048 512-byte logical blocks",
+        "HOST-WROTE-THIS",
+        "SiFive PLIC    8 Edge      virtio0",
+        "reboot: Power down",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    assert_eq!(&after[7 * 512..7 * 512 + 16], b"GUEST-WROTE-THIS", "the guest's write reached the disk");
+    assert_eq!(after[7 * 512 + 16..8 * 512], bytes[7 * 512 + 16..8 * 512], "the rest of that sector is as it was");
+    assert_eq!(after[..7 * 512], bytes[..7 * 512], "sectors before it are untouched");
+    assert_eq!(after[8 * 512..], bytes[8 * 512..], "sectors after it are untouched");
 }

@@ -7,8 +7,9 @@
 //! ```text
 //! 0x0010_0000  TEST      power-off (QEMU's sifive_test): the device OpenSBI shuts the machine down with
 //! 0x0200_0000  CLINT     software interrupt, timer (mtime, mtimecmp)
-//! 0x0c00_0000  PLIC      external interrupts: 1 = PIT, 2 = keyboard, 3 = sound stream, 10 = UART
+//! 0x0c00_0000  PLIC      external interrupts: 1 = PIT, 2 = keyboard, 3 = sound stream, 8 = virtio, 10 = UART
 //! 0x1000_0000  UART      16550 serial console (the keyboard's input arrives here too)
+//! 0x1000_1000  VIRTIO    virtio-mmio block device (the `--disk` image, for Linux)
 //! 0x1100_0000  DEV       the pebble devices below (keyboard, PIT, disk, sound, display)
 //! 0x8000_0000  RAM
 //! ```
@@ -60,6 +61,13 @@ pub const UART_BASE: u64 = 0x1000_0000;
 pub const UART_SIZE: u64 = 0x100;
 /// PLIC source of the UART.
 pub const IRQ_UART: u32 = 10;
+
+/// A virtio-mmio block device (see `virtio.rs`): the disk attached with `--disk`, as the kernel
+/// sees it. The address is QEMU's first virtio slot.
+pub const VIRTIO_BASE: u64 = 0x1000_1000;
+pub const VIRTIO_SIZE: u64 = 0x1000;
+/// PLIC source of the virtio block device.
+pub const IRQ_VIRTIO: u32 = 8;
 
 pub const DEV_BASE: u64 = 0x1100_0000;
 pub const DEV_SIZE: u64 = 0x200;

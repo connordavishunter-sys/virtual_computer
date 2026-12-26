@@ -4,6 +4,7 @@ use crate::audio::{Audio, Clock};
 use crate::disk::Storage;
 use crate::platform::*;
 use crate::uart::Uart;
+use crate::virtio::VirtioBlk;
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
@@ -170,6 +171,7 @@ pub struct Bus {
     pub fb: FbRegs,
     disk: Option<Box<dyn Storage>>,
     pub disk_status: u64,
+    pub virtio: VirtioBlk,
     pub audio: Audio,
     pub audio_status: u64,
     pub pcm_status: u64,
@@ -203,6 +205,7 @@ impl Bus {
             fb: FbRegs::default(),
             disk: None,
             disk_status: 0,
+            virtio: VirtioBlk::new(),
             audio: Audio::new(),
             audio_status: 0,
             pcm_status: 0,
@@ -325,6 +328,9 @@ impl Bus {
         if self.uart.irq_line(&self.kbd) {
             l |= 1 << IRQ_UART;
         }
+        if self.virtio.irq_line() {
+            l |= 1 << IRQ_VIRTIO;
+        }
         l
     }
 
@@ -423,6 +429,10 @@ impl Bus {
             }
             return Ok(self.uart.read(off, &mut self.kbd, &mut self.out) as u64);
         }
+        if (VIRTIO_BASE..VIRTIO_BASE + VIRTIO_SIZE).contains(&addr) {
+            let sectors = self.disk.as_ref().map(|d| d.len() / DISK_SECTOR_SIZE);
+            return self.virtio.read(addr - VIRTIO_BASE, len, sectors);
+        }
         if (TEST_BASE..TEST_BASE + TEST_SIZE).contains(&addr) {
             return if len == 4 { Ok(0) } else { Err(()) };
         }
@@ -507,6 +517,13 @@ impl Bus {
                 if let Err(e) = self.uart.write(off, val as u8, &mut self.kbd, &mut self.out) {
                     self.io_error.get_or_insert(e.to_string());
                 }
+            }
+            return Ok(());
+        }
+        if (VIRTIO_BASE..VIRTIO_BASE + VIRTIO_SIZE).contains(&addr) {
+            // a notified queue is served before the store finishes
+            if self.virtio.write(addr - VIRTIO_BASE, len, val)? {
+                self.virtio.process(&mut self.ram, &mut self.disk);
             }
             return Ok(());
         }

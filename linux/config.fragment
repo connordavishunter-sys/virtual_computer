@@ -1,5 +1,5 @@
 # Kernel options for Pebble, on top of `make tinyconfig`: a 64-bit RISC-V kernel with no FPU, a
-# 16550 console, an initramfs, and as little else as possible. Scripts (#!), users and futexes are there
+# 16550 console, an initramfs, a virtio block device with ext2/3/4 on it, and as little else as possible. Scripts (#!), users and futexes are there
 # for BusyBox and the programs in the root file system (userland.sh).
 CONFIG_64BIT=y
 CONFIG_MMU=y
@@ -15,6 +15,12 @@ CONFIG_SERIAL_8250_CONSOLE=y
 CONFIG_SERIAL_OF_PLATFORM=y
 CONFIG_SERIAL_EARLYCON=y
 CONFIG_BLK_DEV_INITRD=y
+CONFIG_BLOCK=y
+CONFIG_BLK_DEV=y
+CONFIG_VIRTIO_MENU=y
+CONFIG_VIRTIO_MMIO=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_EXT4_FS=y
 CONFIG_RD_GZIP=n
 CONFIG_BINFMT_ELF=y
 CONFIG_BINFMT_SCRIPT=y

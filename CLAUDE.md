@@ -29,7 +29,7 @@ Single crate, a library (`pebble`, `src/lib.rs`) plus the `pebble` binary (`src/
 - `cpu.rs`: hart, CSRs, traps, Sv39 walker with a software TLB (flushed on `satp`/`sfence.vma`). Compressed instructions are expanded to 32-bit by `rvc.rs` after fetch. PMP registers are stored but not enforced; no F/D.
 - `bus.rs`: physical memory plus the devices on it (RAM, CLINT, PLIC, UART, the Pebble device window). Owns the timebase: host wall-clock, or deterministic `Timebase::Steps(n)` where `wfi` jumps the clock to the next deadline.
 - `platform.rs`: **the single source of truth for the memory map, register offsets and DMA command-block layouts.** The map mirrors QEMU's `virt` for the test device/CLINT/PLIC/UART/RAM so OpenSBI and kernels work unmodified; the "Pebble devices" (keyboard, disk, framebuffer, two sound paths, PIT) are a legacy-register window at `DEV_BASE` and are *not* in the device tree.
-- `uart.rs` (16550), `disk.rs` (sector storage), `audio.rs` + `alsa.rs` (mixer/stream and live playback thread), `term.rs` (host terminal cbreak mode).
+- `uart.rs` (16550), `disk.rs` (sector storage), `virtio.rs` (virtio-mmio block device on the same storage, for Linux), `audio.rs` + `alsa.rs` (mixer/stream and live playback thread), `term.rs` (host terminal cbreak mode).
 - `boot.rs` + `fdt.rs` + `elf.rs`: the `pebble boot` loader. Lays out OpenSBI, kernel (`0x8020_0000`), initrd, a generated device tree near the top of RAM, and the `fw_dynamic_info` block. Firmware is not in the repo (found via `--firmware`, `$PEBBLE_FIRMWARE`, or QEMU/distro install paths).
 - `disasm.rs`: used by the CLI, the TUI disassembly pane and trace output.
 
@@ -40,7 +40,7 @@ Single crate, a library (`pebble`, `src/lib.rs`) plus the `pebble` binary (`src/
 
 **File systems**: `fs.rs` is VCFS v2 (FAT-style chains, 64-byte dir entries, every change is one committing sector write; design in [docs/vcfs2.md](docs/vcfs2.md)), exposed by `pebble fs`. `fs1.rs` is the v1 format, kept only for `fs upgrade` and tests.
 
-**Snapshots** (`--save`/`--restore`): format starts `VCSNAP\0` with a version (currently 4); old versions are rejected. Changing what device/CPU state exists means bumping that version. Disk contents, pending input and sound queues are deliberately not included.
+**Snapshots** (`--save`/`--restore`): format starts `VCSNAP\0` with a version (currently 5); old versions are rejected. Changing what device/CPU state exists means bumping that version. Disk contents, pending input and sound queues are deliberately not included.
 
 ## Conventions worth knowing
 

@@ -233,6 +233,13 @@ pub fn machine_dtb(c: &DtbConfig) -> Vec<u8> {
     f.u32("interrupts", IRQ_UART);
     f.end();
 
+    f.begin(&format!("virtio_mmio@{VIRTIO_BASE:x}"));
+    f.str("compatible", "virtio,mmio");
+    f.reg64("reg", VIRTIO_BASE, VIRTIO_SIZE);
+    f.u32("interrupt-parent", PLIC);
+    f.u32("interrupts", IRQ_VIRTIO);
+    f.end();
+
     f.end(); // soc
 
     // power off by writing the "pass" code to the test device (rebooting is not possible)
