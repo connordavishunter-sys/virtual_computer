@@ -634,23 +634,30 @@ fn base64_matches_the_standard_vectors() {
 
 #[test]
 fn the_console_wraps_scrolls_and_handles_carriage_control() {
-    let mut c = Console::new();
+    let mut c = Console::with_size(5, 3);
     c.feed(b"hello\r\nwor");
     c.feed(b"ld\n\xc3"); // a UTF-8 sequence split in two
     c.feed(b"\xa9!");
+    // "world" fills the 5 columns exactly and the line feed after it moves on; the copy has the text whole
     assert_eq!(c.text(), "hello\nworld\n\u{e9}!");
     c.feed(b"\rX\x08Y\ttab");
-    assert_eq!(c.text().lines().last().unwrap(), "Y!      tab");
-    let (rows, cursor) = c.view(5, 3, 0);
-    assert_eq!(rows.len(), 3);
+    assert_eq!(c.text().lines().last().unwrap(), "Y!  tab"); // the tab stops at the edge, "tab" wraps
+    let (rows, cursor) = c.view(3, 0);
+    let live: Vec<String> = rows.iter().map(|l| l.text()).collect();
+    assert_eq!(live.len(), 3);
     assert!(cursor.is_some());
+    // text that is wider than the screen wraps, and the copy of it is one line again
+    c.feed(b"\n0123456789");
+    assert_eq!(c.text().lines().last().unwrap(), "0123456789");
+    assert!(c.max_scroll() > 0, "rows that scrolled off the top are kept");
     // scrolled back, the cursor is out of view and older rows show
-    let (back, cursor) = c.view(5, 3, 2);
-    assert_ne!(rows, back);
+    let (back, cursor) = c.view(3, 2);
+    let back: Vec<String> = back.iter().map(|l| l.text()).collect();
+    assert_eq!(back, live, "two rows back is where the screen was before the last line");
     assert!(cursor.is_none());
-    assert!(c.rows_at(5) > c.rows_at(80));
     c.clear();
     assert_eq!(c.text(), "");
+    assert_eq!(c.size(), (5, 3), "clearing keeps the size");
 }
 
 #[test]
@@ -1297,4 +1304,309 @@ fn linux_boots_from_the_settings_dialog_and_takes_typing() {
     press(&mut app, KeyCode::Enter);
     wait(&mut app, "the power-off", |a| matches!(a.snap.as_ref().map(|s| &s.state), Some(pebble::tui::machine::RunState::Halted(0))));
     assert!(app.console.text().contains("reboot: Power down"));
+}
+
+#[test]
+fn keys_use_the_terminals_modes_and_modifiers() {
+    use pebble::tui::app::key_bytes_for;
+    let k = |c, m, app| key_bytes_for(&KeyEvent::new(c, m), app);
+    let (none, ctrl, shift, alt) = (KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::SHIFT, KeyModifiers::ALT);
+    // application cursor mode (a program sent ESC [ ? 1 h) changes the arrows and Home and End, not the rest
+    assert_eq!(k(KeyCode::Up, none, true), b"\x1bOA");
+    assert_eq!(k(KeyCode::Home, none, true), b"\x1bOH");
+    assert_eq!(k(KeyCode::Delete, none, true), b"\x1b[3~");
+    assert_eq!(k(KeyCode::Left, none, false), b"\x1b[D");
+    // modifiers are numbered the xterm way, in either mode
+    assert_eq!(k(KeyCode::Right, ctrl, false), b"\x1b[1;5C");
+    assert_eq!(k(KeyCode::Left, ctrl, true), b"\x1b[1;5D");
+    assert_eq!(k(KeyCode::Up, shift, false), b"\x1b[1;2A");
+    assert_eq!(k(KeyCode::Down, alt | ctrl, false), b"\x1b[1;7B");
+    assert_eq!(k(KeyCode::Delete, ctrl, false), b"\x1b[3;5~");
+    assert_eq!(k(KeyCode::PageUp, none, false), b"\x1b[5~");
+    assert_eq!(k(KeyCode::PageDown, none, false), b"\x1b[6~");
+    assert_eq!(k(KeyCode::Insert, none, false), b"\x1b[2~");
+    assert_eq!(k(KeyCode::BackTab, shift, false), b"\x1b[Z");
+    assert_eq!(k(KeyCode::F(12), none, false), b"\x1b[24~");
+    // control characters
+    assert_eq!(k(KeyCode::Char('['), ctrl, false), vec![0x1b]);
+    assert_eq!(k(KeyCode::Char('\\'), ctrl, false), vec![0x1c]);
+    assert_eq!(k(KeyCode::Char(' '), ctrl, false), vec![0]);
+    assert_eq!(k(KeyCode::Char('d'), ctrl, false), vec![4]);
+    assert_eq!(k(KeyCode::Char('_'), ctrl, false), vec![0x1f]);
+}
+
+/// Boots the BusyBox root file system (linux/build.sh) in the interface and uses it as a terminal:
+/// colours, the size of the screen reaching the guest, and a full-screen program.
+#[test]
+fn busybox_in_the_interface_shows_colours_knows_the_screen_size_and_runs_vi() {
+    let Some(dir) = std::env::var_os("PEBBLE_LINUX") else {
+        eprintln!("PEBBLE_LINUX is not set: skipping");
+        return;
+    };
+    let dir = Path::new(&dir);
+    if !dir.join("rootfs.cpio").exists() || pebble::boot::find_firmware().is_none() {
+        eprintln!("no rootfs.cpio or no OpenSBI: skipping");
+        return;
+    }
+    let work = tmp("busybox-tui");
+    let settings = Settings {
+        opensbi: true,
+        kernel: dir.join("Image").to_string_lossy().into_owned(),
+        initrd: dir.join("rootfs.cpio").to_string_lossy().into_owned(),
+        boot_args: "console=ttyS0".into(),
+        ram: "128M".into(),
+        autorun: true,
+        last_dir: work.to_string_lossy().into_owned(),
+        ..Settings::default()
+    };
+    let mut app = App::new(Launch { settings, config: Some(work.join("config")), ..Launch::default() }).unwrap();
+    app.do_action(Action::LayoutConsole);
+    let (w, h) = (100u16, 30u16);
+    let wait_for = |app: &mut App, what: &str, ok: &dyn Fn(&App) -> bool| {
+        let start = Instant::now();
+        loop {
+            app.refresh();
+            render(app, w, h); // the console takes the size of its pane
+            if ok(app) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "timed out waiting for {what}:\n{}", app.console.text());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let run = |app: &mut App, cmd: &str| {
+        typed(app, cmd);
+        press(app, KeyCode::Enter);
+    };
+    wait_for(&mut app, "the prompt", &|a| a.console.text().contains("\npebble:~ #")); // (the console's text ends without the blank after the #)
+    // the pane is as big as the console gets; the guest learns that from the terminal
+    let (cols, crows) = app.console.size();
+    assert!(cols >= 90 && crows >= 20, "{cols}x{crows}");
+    run(&mut app, "resize > /dev/null; stty size");
+    wait_for(&mut app, "stty", &|a| a.console.text().contains(&format!("\n{crows} {cols}")));
+
+    // colours arrive as colours, not as characters
+    run(&mut app, "echo -e '\\033[1;31mred\\033[0m plain'");
+    wait_for(&mut app, "the colours", &|a| a.console.text().ends_with("red plain\npebble:~ #"));
+    let text = app.console.text();
+    assert!(!text.contains('\u{1b}'), "an escape character reached the screen:\n{text}");
+    assert!(!text.contains("\n[1;31mred"), "the sequence was printed instead of obeyed:\n{text}");
+    let rows = render(&mut app, w, h);
+    assert!(rows.iter().any(|r| r.contains("red plain")), "{rows:#?}");
+    let (lines, _) = app.console.view(crows, 0);
+    let red = lines.iter().flat_map(|l| l.cells.iter()).find(|c| c.ch == 'r' && c.attr.fg == pebble::tui::console::Colour::Indexed(1));
+    assert!(red.is_some_and(|c| c.attr.flags & pebble::tui::console::BOLD != 0), "no bold red r on the screen");
+
+    // vi uses the alternate screen, draws with cursor addressing, and leaves the screen as it was
+    run(&mut app, "vi /tmp/note");
+    wait_for(&mut app, "vi", &|a| a.console.on_alternate_screen());
+    typed(&mut app, "ihello from vi");
+    press(&mut app, KeyCode::Esc);
+    wait_for(&mut app, "vi's screen", &|a| {
+        let t = a.console.text();
+        t.contains("hello from vi") && t.contains("\n~")
+    });
+    assert!(render(&mut app, w, h).iter().any(|r| r.contains("hello from vi")));
+    typed(&mut app, ":wq");
+    press(&mut app, KeyCode::Enter);
+    wait_for(&mut app, "vi to exit", &|a| !a.console.on_alternate_screen());
+    run(&mut app, "cat /tmp/note");
+    wait_for(&mut app, "the file", &|a| a.console.text().ends_with("hello from vi\npebble:~ #"));
+    let text = app.console.text();
+    assert!(text.contains("red plain"), "the screen from before vi is back:\n{text}");
+}
+
+// ------------------------------------------------------------------ editing, quitting, zoom, messages
+
+fn lines_at(app: &mut App, w: u16, h: u16) -> String {
+    render(app, w, h).join("\n")
+}
+
+#[test]
+fn text_fields_edit_at_the_cursor() {
+    let dir = tmp("cursor");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    screen(&mut app);
+    // the address prompt
+    press(&mut app, KeyCode::F(2)); // disassembly
+    typed(&mut app, "g");
+    typed(&mut app, "0x1234");
+    press(&mut app, KeyCode::Home);
+    typed(&mut app, "X");
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Delete);
+    let Modal::Prompt(p) = &app.modal else { panic!("no prompt") };
+    assert_eq!((p.text.as_str(), p.cursor), ("X0x12", 5));
+    let s = screen(&mut app);
+    assert!(has(&s, "> X0x12"), "{s}");
+    press(&mut app, KeyCode::Esc);
+    // the file picker's name
+    press(&mut app, KeyCode::F(3));
+    typed(&mut app, "abc");
+    press(&mut app, KeyCode::Left);
+    typed(&mut app, "X");
+    let Modal::Picker(p, _) = &app.modal else { panic!("no picker") };
+    assert_eq!(p.name, "abXc");
+    press(&mut app, KeyCode::Esc);
+    // the settings dialog: RAM size is the sixth field
+    app.do_action(Action::Settings);
+    for _ in 0..5 {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Backspace);
+    let Modal::Settings(d) = &app.modal else { panic!("no settings") };
+    assert_eq!(d.s.ram, "1M", "the 6 before the cursor went, not the M at the end");
+    // a paste goes in at the cursor
+    app.on_paste("2\nignored".into());
+    let Modal::Settings(d) = &app.modal else { panic!("no settings") };
+    assert_eq!(d.s.ram, "12M");
+    press(&mut app, KeyCode::Esc);
+}
+
+#[test]
+fn q_asks_before_throwing_a_running_machine_away_but_ctrl_q_does_not() {
+    let dir = tmp("qask");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    screen(&mut app);
+    press(&mut app, KeyCode::F(2)); // disassembly: `q` is a command there
+    typed(&mut app, "q");
+    assert!(!app.quit);
+    assert!(matches!(app.modal, Modal::Confirm(_)));
+    let s = screen(&mut app);
+    assert!(has(&s, "Quit Pebble?") && has(&s, "Cancel"), "{s}");
+    // saying no keeps everything
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.quit && matches!(app.modal, Modal::None));
+    // so does the mouse
+    typed(&mut app, "q");
+    screen(&mut app);
+    click_hit(&mut app, Hit::ConfirmNo);
+    assert!(!app.quit && matches!(app.modal, Modal::None));
+    screen(&mut app);
+    typed(&mut app, "q");
+    screen(&mut app);
+    click_hit(&mut app, Hit::ConfirmYes);
+    assert!(app.quit);
+    // `q` twice quits
+    app.quit = false;
+    typed(&mut app, "qq");
+    assert!(app.quit);
+    // Ctrl-Q never asks
+    app.quit = false;
+    app.modal = Modal::None;
+    app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+    assert!(app.quit);
+}
+
+#[test]
+fn zoom_shows_the_focused_pane_alone_and_narrow_windows_can_still_reach_memory() {
+    let dir = tmp("zoom");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    let s = lines_at(&mut app, 120, 40);
+    assert!(has(&s, "Registers") && has(&s, "Disassembly") && has(&s, "Console"), "{s}");
+    app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT));
+    assert!(app.zoom);
+    let s = lines_at(&mut app, 120, 40);
+    assert!(has(&s, "Console") && !has(&s, "Registers") && !has(&s, "Disassembly"), "{s}");
+    assert!(has(&s, "Unzoom"), "the hint says how to undo it: {s}");
+    // F2 moves the zoom on to the next pane
+    press(&mut app, KeyCode::F(2));
+    let s = lines_at(&mut app, 120, 40);
+    assert!(has(&s, "Disassembly") && !has(&s, "Console"), "{s}");
+    typed(&mut app, "z"); // the debugger key, too
+    assert!(!app.zoom);
+    assert!(has(&lines_at(&mut app, 120, 40), "Registers"));
+    // the menu item does the same, and the layouts leave it
+    app.do_action(Action::ZoomPane);
+    assert!(app.zoom);
+    app.do_action(Action::LayoutDebugger);
+    assert!(!app.zoom);
+    // a narrow window has no room for the right column: the memory pane takes the whole screen
+    let s = lines_at(&mut app, 70, 20);
+    assert!(!has(&s, "Registers") && !has(&s, "Memory @") && has(&s, "registers and memory"), "{s}");
+    assert_eq!(app.focus, Focus::Disasm);
+    press(&mut app, KeyCode::F(2));
+    assert_eq!(app.focus, Focus::Memory);
+    let s = lines_at(&mut app, 70, 20);
+    assert!(has(&s, "Memory @"), "{s}");
+}
+
+#[test]
+fn a_long_help_scrolls_on_a_short_screen() {
+    let dir = tmp("helpscroll");
+    let mut app = empty_app(&dir);
+    press(&mut app, KeyCode::F(1));
+    let s = lines_at(&mut app, 100, 14);
+    assert!(has(&s, "Anywhere") && !has(&s, "This list scrolls"), "{s}");
+    assert!(has(&s, "lines 1-"), "it says where in the list it is: {s}");
+    press(&mut app, KeyCode::End);
+    let s = lines_at(&mut app, 100, 14);
+    assert!(has(&s, "This list scrolls") && !has(&s, "Anywhere"), "{s}");
+    press(&mut app, KeyCode::PageUp);
+    let s = lines_at(&mut app, 100, 14);
+    assert!(!has(&s, "This list scrolls"), "{s}");
+    mouse(&mut app, MouseEventKind::ScrollUp, 50, 7);
+    press(&mut app, KeyCode::Home);
+    assert!(has(&lines_at(&mut app, 100, 14), "Anywhere"));
+    // a tall screen shows all of it and does not offer to scroll
+    let s = lines_at(&mut app, 100, 50);
+    assert!(has(&s, "This list scrolls") && !has(&s, "lines 1-"), "{s}");
+    press(&mut app, KeyCode::Esc);
+    assert!(matches!(app.modal, Modal::None));
+}
+
+#[test]
+fn messages_stay_through_keys_fade_on_their_own_and_errors_are_red() {
+    use ratatui::style::Color;
+    let dir = tmp("msg");
+    let mut app = empty_app(&dir);
+    app.say("something happened");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.msg, "something happened", "a key does not take the message away");
+    app.msg_ttl = Duration::from_millis(30);
+    app.refresh();
+    assert!(!app.msg.is_empty());
+    std::thread::sleep(Duration::from_millis(60));
+    app.refresh();
+    assert!(app.msg.is_empty(), "it faded");
+    // an error is drawn in red, a note is not
+    for (err, red) in [(true, true), (false, false)] {
+        if err {
+            app.fail("boom");
+        } else {
+            app.say("boom");
+        }
+        let mut t = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        t.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let row = (0..10u16).find(|&y| (0..60u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().contains("boom")).expect("the message is on screen");
+        let x = (0..60u16).find(|&x| buf[(x, row)].symbol() == "b").unwrap();
+        assert_eq!(buf[(x, row)].fg == Color::Red, red, "error={err}");
+    }
+    app.say("fine");
+    assert!(!app.msg_err);
+}
+
+#[test]
+fn the_hint_line_shows_keys_and_keeps_the_important_ones_on_a_narrow_screen() {
+    let dir = tmp("hint");
+    let mut app = empty_app(&dir);
+    let s = lines_at(&mut app, 100, 24);
+    assert!(has(&s, " F3  Open a program") && has(&s, " F10  Menu") && has(&s, " Ctrl-Q  Quit"), "{s}");
+    let mut app = app_with(&dir, false);
+    wait(&mut app, "the first frame", |a| a.snap.is_some());
+    let wide = lines_at(&mut app, 140, 30);
+    assert!(has(&wide, " F7  Step") && has(&wide, " F10  Menu"), "{wide}");
+    for w in [30u16, 40, 50, 70] {
+        let s = lines_at(&mut app, w, 20);
+        let last = s.lines().last().unwrap();
+        assert!(has(last, "F10"), "Menu stays at {w} columns: {last:?}");
+        assert!(last.chars().count() <= w as usize);
+    }
 }

@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod console;
+pub mod input;
 pub mod machine;
 pub mod picker;
 pub mod settings;

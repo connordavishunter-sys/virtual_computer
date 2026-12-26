@@ -1,8 +1,10 @@
 //! The emulator's configuration, as the settings dialog edits it and as it is kept on disk.
 
+use super::input;
 use super::machine::{BootSpec, DiskSpec, MachineConfig, Program};
 use crate::audio::AudioOpts;
 use crate::util::{parse_bytes, parse_ram};
+use ratatui::crossterm::event::KeyEvent;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
@@ -371,12 +373,14 @@ impl Field {
 pub struct SettingsDlg {
     pub s: Settings,
     pub sel: usize,
+    /// The text cursor in the selected field (a character index; past the end means the end).
+    pub cursor: usize,
     pub error: String,
 }
 
 impl SettingsDlg {
     pub fn new(s: Settings) -> SettingsDlg {
-        SettingsDlg { s, sel: 0, error: String::new() }
+        SettingsDlg { s, sel: 0, cursor: 0, error: String::new() }
     }
 
     pub fn field(&self) -> Field {
@@ -438,31 +442,44 @@ impl SettingsDlg {
         self.error.clear();
     }
 
+    /// Select field `i`, with the cursor at the end of its text.
+    pub fn select(&mut self, i: usize) {
+        self.sel = i.min(FIELDS.len() - 1);
+        self.cursor_to_end();
+    }
+
+    pub fn cursor_to_end(&mut self) {
+        self.cursor = self.value(self.field()).chars().count();
+    }
+
     pub fn move_sel(&mut self, delta: i32) {
         let n = FIELDS.len() as i32;
-        self.sel = (self.sel as i32 + delta).rem_euclid(n) as usize;
+        self.select((self.sel as i32 + delta).rem_euclid(n) as usize);
     }
 
-    pub fn type_char(&mut self, c: char) {
+    /// An editing key for the selected text field (false if it is not one, or the field is no text).
+    pub fn edit(&mut self, k: &KeyEvent) -> bool {
         let f = self.field();
-        if let Some(t) = self.text_mut(f) {
-            t.push(c);
+        let mut cursor = self.cursor;
+        let done = match self.text_mut(f) {
+            Some(t) => input::edit(t, &mut cursor, k),
+            None => false,
+        };
+        self.cursor = cursor;
+        if done {
             self.error.clear();
         }
+        done
     }
 
-    pub fn backspace(&mut self) {
+    /// Pasted text goes into the selected text field at the cursor.
+    pub fn paste(&mut self, text: &str) {
         let f = self.field();
+        let mut cursor = self.cursor;
         if let Some(t) = self.text_mut(f) {
-            t.pop();
+            input::insert_str(t, &mut cursor, text);
             self.error.clear();
         }
-    }
-
-    pub fn clear_field(&mut self) {
-        let f = self.field();
-        if let Some(t) = self.text_mut(f) {
-            t.clear();
-        }
+        self.cursor = cursor;
     }
 }

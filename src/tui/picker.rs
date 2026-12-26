@@ -1,5 +1,6 @@
 //! A file picker: browse folders, pick a file or type a name.
 
+use super::input;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::{Path, PathBuf};
 
@@ -48,6 +49,8 @@ pub struct Picker {
     pub scroll: usize,
     /// The name or path being typed.
     pub name: String,
+    /// The text cursor in `name` (a character index).
+    pub cursor: usize,
     pub hidden: bool,
     pub error: String,
     /// How many rows the list shows (the drawing sets it, for paging).
@@ -70,6 +73,7 @@ impl Picker {
             sel: 0,
             scroll: 0,
             name: name.to_string(),
+            cursor: name.chars().count(),
             hidden: false,
             error: String::new(),
             rows: 10,
@@ -113,9 +117,15 @@ impl Picker {
         self.scroll = 0;
     }
 
+    /// Replace the typed name, with the cursor after it.
+    pub fn set_name(&mut self, name: String) {
+        self.cursor = name.chars().count();
+        self.name = name;
+    }
+
     pub fn enter_dir(&mut self, dir: PathBuf) {
         self.dir = dir.canonicalize().unwrap_or(dir);
-        self.name.clear();
+        self.set_name(String::new());
         self.fresh = false;
         self.reload();
     }
@@ -191,7 +201,7 @@ impl Picker {
     /// Open the entry at `i` (folders are entered, files chosen).
     pub fn open_row(&mut self, i: usize) -> Outcome {
         self.select(i);
-        self.name.clear();
+        self.set_name(String::new());
         self.accept()
     }
 
@@ -213,12 +223,14 @@ impl Picker {
         if self.fresh && matches!(k.code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Tab) && !alt && !(ctrl && k.code != KeyCode::Char('u')) {
             self.fresh = false;
             if k.code != KeyCode::Tab {
-                self.name.clear();
+                self.set_name(String::new());
                 if k.code == KeyCode::Backspace {
                     return Outcome::Open;
                 }
             }
         }
+        // Home and End walk the list until a name is being typed, then they move in the name
+        let typing = !self.name.is_empty();
         match k.code {
             KeyCode::Esc => return Outcome::Cancel,
             KeyCode::Enter => return self.accept(),
@@ -227,29 +239,26 @@ impl Picker {
             KeyCode::Down => self.select(self.sel + 1),
             KeyCode::PageUp => self.select(self.sel.saturating_sub(page)),
             KeyCode::PageDown => self.select(self.sel + page),
-            KeyCode::Home => self.select(0),
-            KeyCode::End => self.select(usize::MAX),
+            KeyCode::Home if !typing => self.select(0),
+            KeyCode::End if !typing => self.select(usize::MAX),
             KeyCode::Char('h') if alt => self.toggle_hidden(),
-            KeyCode::Char('u') if ctrl => self.name.clear(),
             KeyCode::Tab => {
                 // complete the name from the selected entry
                 if let Some(e) = self.entries.get(self.sel).filter(|e| e.name != "..") {
-                    self.name = if e.dir { format!("{}/", e.name) } else { e.name.clone() };
+                    self.set_name(if e.dir { format!("{}/", e.name) } else { e.name.clone() });
                 }
             }
-            KeyCode::Backspace => {
-                if self.name.pop().is_none() {
-                    self.go_up();
-                } else {
-                    self.follow_typing();
+            // nothing left to delete: Backspace goes up a folder
+            KeyCode::Backspace if self.name.is_empty() => self.go_up(),
+            _ => {
+                if input::edit(&mut self.name, &mut self.cursor, &k) {
+                    self.error.clear();
+                    // the list follows what is typed at the end of the name
+                    if matches!(k.code, KeyCode::Char(_) | KeyCode::Backspace) && self.cursor == self.name.chars().count() {
+                        self.follow_typing();
+                    }
                 }
             }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                self.name.push(c);
-                self.error.clear();
-                self.follow_typing();
-            }
-            _ => {}
         }
         Outcome::Open
     }

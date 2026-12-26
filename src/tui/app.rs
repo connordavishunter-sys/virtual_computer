@@ -2,6 +2,7 @@
 
 use super::console::Console;
 use super::machine::{lock, Backend, Cmd, DiskSpec, MachineConfig, Program, RunState, Snapshot, Symbols, ViewReq};
+use super::input;
 use super::picker::{Outcome, Picker, Purpose};
 use super::settings::{Field, Kind, Settings, SettingsDlg, FIELDS};
 use crate::audio::Volume;
@@ -74,6 +75,7 @@ pub enum Action {
     LowerScreen,
     LowerCsrs,
     FollowPc,
+    ZoomPane,
     Keys,
     About,
 }
@@ -160,6 +162,7 @@ pub const MENUS: [MenuDef; 5] = [
             item("CSR pane", "", Action::LowerCsrs),
             SEP,
             item("Follow PC", ".", Action::FollowPc),
+            item("Zoom pane", "Alt-Z", Action::ZoomPane),
         ],
     },
     MenuDef {
@@ -199,6 +202,8 @@ pub enum Hit {
     PromptOk,
     PromptCancel,
     MsgOk,
+    ConfirmYes,
+    ConfirmNo,
     /// Inside a dialog, swallowing clicks that miss every control.
     Dialog,
     /// Outside a dialog.
@@ -215,6 +220,8 @@ pub struct Prompt {
     pub title: String,
     pub label: String,
     pub text: String,
+    /// The text cursor (a character index).
+    pub cursor: usize,
     pub kind: PromptKind,
     pub error: String,
 }
@@ -222,6 +229,36 @@ pub struct Prompt {
 pub struct Message {
     pub title: String,
     pub lines: Vec<String>,
+    /// The first line shown, for a message longer than the screen.
+    pub scroll: usize,
+    /// How many lines the dialog shows (the drawing sets it, for paging).
+    pub rows: usize,
+}
+
+impl Message {
+    pub fn new(title: &str, lines: Vec<String>) -> Message {
+        Message { title: title.to_string(), lines, scroll: 0, rows: 10 }
+    }
+
+    pub fn scroll_by(&mut self, delta: i64) {
+        let max = self.lines.len().saturating_sub(self.rows.max(1));
+        self.scroll = (self.scroll as i64 + delta).clamp(0, max as i64) as usize;
+    }
+}
+
+/// What a confirmation dialog does when it is agreed to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConfirmKind {
+    Quit,
+}
+
+/// A question with two answers.
+pub struct Confirm {
+    pub title: String,
+    pub lines: Vec<String>,
+    /// The label of the button that agrees.
+    pub yes: &'static str,
+    pub kind: ConfirmKind,
 }
 
 pub enum Modal {
@@ -231,6 +268,7 @@ pub enum Modal {
     Settings(SettingsDlg),
     Prompt(Prompt),
     Message(Message),
+    Confirm(Confirm),
 }
 
 /// How to start.
@@ -265,6 +303,8 @@ pub struct App {
     pub console_scroll: usize,
     pub focus: Focus,
     pub layout: Layout,
+    /// The debugger shows only the focused pane, as big as the screen.
+    pub zoom: bool,
     pub lower: Lower,
     pub mem_addr: u64,
     pub mem_rows: usize,
@@ -278,6 +318,12 @@ pub struct App {
     pub menu: Option<MenuState>,
     pub modal: Modal,
     pub msg: String,
+    /// `msg` is an error (drawn in red).
+    pub msg_err: bool,
+    /// What `msg` was when it was last looked at, and when it changed: it fades after a while.
+    msg_seen: (String, Instant),
+    /// How long a message stays.
+    pub msg_ttl: Duration,
     /// The file the settings are kept in.
     pub config: Option<PathBuf>,
     /// The live sound's volume, shared with the sound output (0 to 100).
@@ -295,23 +341,59 @@ pub struct App {
     fb_seen: bool,
 }
 
-/// The bytes a key press sends to the guest keyboard.
+/// The bytes a key press sends to the guest keyboard (arrow keys the way a terminal sends them by default).
 pub fn key_bytes(k: &KeyEvent) -> Vec<u8> {
+    key_bytes_for(k, false)
+}
+
+/// The bytes a key press sends, for a terminal whose application cursor mode is `app_cursor` (the guest
+/// switches it with `ESC [ ? 1 h`: arrows and Home/End then send `ESC O x` instead of `ESC [ x`).
+/// Shift, Alt and Ctrl on the cursor and editing keys are sent the xterm way, as `ESC [ 1 ; m x`.
+pub fn key_bytes_for(k: &KeyEvent, app_cursor: bool) -> Vec<u8> {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = k.modifiers.contains(KeyModifiers::ALT);
+    // xterm's modifier number: 1 plus shift 1, alt 2, ctrl 4
+    let m = 1 + shift as u8 + 2 * alt as u8 + 4 * ctrl as u8;
+    // a cursor key: `ESC [ x`, or `ESC O x` in application mode, or `ESC [ 1 ; m x` with modifiers
+    let cursor = |x: char| match m {
+        1 if app_cursor => format!("\x1bO{x}").into_bytes(),
+        1 => format!("\x1b[{x}").into_bytes(),
+        _ => format!("\x1b[1;{m}{x}").into_bytes(),
+    };
+    // an editing or function key: `ESC [ n ~`, with the modifier after a semicolon
+    let tilde = |n: u8| if m == 1 { format!("\x1b[{n}~").into_bytes() } else { format!("\x1b[{n};{m}~").into_bytes() };
     match k.code {
-        KeyCode::Char(c) if ctrl && c.is_ascii_alphabetic() => vec![(c.to_ascii_uppercase() as u8) & 0x1f],
+        KeyCode::Char(c) if ctrl => match c {
+            'a'..='z' | 'A'..='Z' => vec![(c.to_ascii_uppercase() as u8) & 0x1f],
+            '@' | ' ' | '2' => vec![0],
+            '[' | '3' => vec![0x1b],
+            '\\' | '4' => vec![0x1c],
+            ']' | '5' => vec![0x1d],
+            '^' | '6' => vec![0x1e],
+            '_' | '7' | '/' => vec![0x1f],
+            '?' | '8' => vec![0x7f],
+            _ => c.to_string().into_bytes(),
+        },
         KeyCode::Char(c) => c.to_string().into_bytes(),
         KeyCode::Enter => vec![b'\n'],
         KeyCode::Tab => vec![b'\t'],
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
         KeyCode::Backspace => vec![0x7f],
         KeyCode::Esc => vec![0x1b],
-        KeyCode::Up => b"\x1b[A".to_vec(),
-        KeyCode::Down => b"\x1b[B".to_vec(),
-        KeyCode::Right => b"\x1b[C".to_vec(),
-        KeyCode::Left => b"\x1b[D".to_vec(),
-        KeyCode::Home => b"\x1b[H".to_vec(),
-        KeyCode::End => b"\x1b[F".to_vec(),
-        KeyCode::Delete => b"\x1b[3~".to_vec(),
+        KeyCode::Up => cursor('A'),
+        KeyCode::Down => cursor('B'),
+        KeyCode::Right => cursor('C'),
+        KeyCode::Left => cursor('D'),
+        KeyCode::Home => cursor('H'),
+        KeyCode::End => cursor('F'),
+        KeyCode::Insert => tilde(2),
+        KeyCode::Delete => tilde(3),
+        KeyCode::PageUp => tilde(5),
+        KeyCode::PageDown => tilde(6),
+        // F1 to F10 belong to the interface
+        KeyCode::F(11) => tilde(23),
+        KeyCode::F(12) => tilde(24),
         _ => Vec::new(),
     }
 }
@@ -351,6 +433,9 @@ pub fn base64(data: &[u8]) -> String {
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
+/// How long a message stays in the status line.
+const MSG_TIME: Duration = Duration::from_secs(6);
+
 impl App {
     pub fn new(launch: Launch) -> Result<App, String> {
         let volume = launch.settings.volume_percent().unwrap_or(100);
@@ -368,6 +453,7 @@ impl App {
             console_scroll: 0,
             focus: Focus::Console,
             layout: Layout::Debugger,
+            zoom: false,
             lower: Lower::Memory,
             mem_addr: RAM_BASE,
             mem_rows: 8,
@@ -380,6 +466,9 @@ impl App {
             menu: None,
             modal: Modal::None,
             msg: String::new(),
+            msg_err: false,
+            msg_seen: (String::new(), Instant::now()),
+            msg_ttl: MSG_TIME,
             config: launch.config.clone().or_else(Settings::config_path),
             volume: Arc::new(AtomicU8::new(volume)),
             premute: 100,
@@ -401,7 +490,7 @@ impl App {
         } else if app.settings.boots() {
             // OpenSBI boot is on and a kernel is named: start it, as an open program would be
             if let Err(e) = app.boot_kernel() {
-                app.msg = e;
+                app.fail(e);
             }
         }
         Ok(app)
@@ -436,11 +525,40 @@ impl App {
         self.volume.store(percent, Ordering::Relaxed);
         self.settings.volume = percent.to_string();
         self.active.volume = self.settings.volume.clone();
-        let saved = self.save_settings();
-        self.msg = match saved {
-            Ok(()) => format!("volume {percent}%"),
-            Err(e) => format!("volume {percent}% (not saved: {e})"),
-        };
+        match self.save_settings() {
+            Ok(()) => self.say(format!("volume {percent}%")),
+            Err(e) => self.fail(format!("volume {percent}% (not saved: {e})")),
+        }
+    }
+
+    /// Show `text` in the status line for a while.
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.msg = text.into();
+        self.msg_err = false;
+        self.msg_seen = (self.msg.clone(), Instant::now());
+    }
+
+    /// Show an error in the status line for a while.
+    pub fn fail(&mut self, text: impl Into<String>) {
+        self.say(text);
+        self.msg_err = true;
+    }
+
+    fn clear_msg(&mut self) {
+        self.msg.clear();
+        self.msg_err = false;
+    }
+
+    /// Let a message go once it has been there long enough (a new one starts the clock).
+    fn fade_message(&mut self) {
+        if self.msg != self.msg_seen.0 {
+            self.msg_seen = (self.msg.clone(), Instant::now());
+        } else if !self.msg.is_empty() && self.msg_seen.1.elapsed() > self.msg_ttl {
+            self.clear_msg();
+        }
+        if self.msg.is_empty() {
+            self.msg_err = false;
+        }
     }
 
     /// Build the machine again from the loaded program and the active settings.
@@ -490,7 +608,7 @@ impl App {
             return Err(e);
         }
         self.focus = Focus::Console;
-        self.msg = format!("booting {}", self.active.kernel);
+        self.say(format!("booting {}", self.active.kernel));
         Ok(())
     }
 
@@ -508,7 +626,7 @@ impl App {
             return Err(e);
         }
         self.focus = Focus::Console;
-        self.msg = format!("loaded {name}");
+        self.say(format!("loaded {name}"));
         Ok(())
     }
 
@@ -524,10 +642,16 @@ impl App {
 
     /// Pull in console output and the latest machine state, and tell the machine what to show.
     pub fn refresh(&mut self) {
+        self.fade_message();
         let Some(b) = &self.backend else { return };
         let bytes = std::mem::take(&mut *lock(&b.out));
         if !bytes.is_empty() {
             self.console.feed(&bytes);
+            // what the guest asked the terminal (where is the cursor, how big is the screen) is typed back
+            let replies = self.console.take_replies();
+            if !replies.is_empty() {
+                b.key(&replies);
+            }
         }
         let new = lock(&b.snap).clone();
         if let Some(old) = &self.snap {
@@ -537,11 +661,13 @@ impl App {
                 let bytes = std::mem::take(&mut *lock(&b.out));
                 self.console.feed(&bytes);
             }
-            if new.state != old.state {
+            if new.state != old.state || (new.why != old.why && !new.why.is_empty()) {
                 self.msg.clear(); // what the machine says now (why it stopped) replaces old news
+                self.msg_err = false;
             }
             if new.note_seq != old.note_seq {
                 self.msg = new.note.clone();
+                self.msg_err = false;
             }
             if new.state == RunState::Running {
                 self.prev_regs = new.regs;
@@ -599,6 +725,7 @@ impl App {
             Action::BootKernel => self.settings.boots(),
             Action::DetachDisk => !self.active.disk.trim().is_empty(),
             Action::SaveSnapshot | Action::LoadSnapshot | Action::GotoAddress | Action::AddBreakpoint | Action::FollowPc => has,
+            Action::ZoomPane => has && self.layout == Layout::Debugger,
             Action::ToggleBreakpoint | Action::ClearBreakpoints => has,
             Action::CopyConsole | Action::ClearConsole => true,
             Action::Run => matches!(state, Some(RunState::Paused)),
@@ -619,6 +746,7 @@ impl App {
             Action::LowerScreen => self.lower == Lower::Screen,
             Action::LowerCsrs => self.lower == Lower::Csrs,
             Action::FollowPc => self.dis_anchor.is_none(),
+            Action::ZoomPane => self.zoom,
             Action::Mute => self.volume_now() == 0,
             _ => false,
         }
@@ -654,17 +782,16 @@ impl App {
             Action::OpenProgram => self.open_picker("Open program (flat binary or ELF)", Purpose::Program, "", None),
             Action::ReloadProgram => {
                 if let Some(p) = self.program_path.clone() {
-                    self.msg = match self.load_program(&p, None) {
-                        Ok(()) => "program reloaded".to_string(),
-                        Err(e) => e,
-                    };
+                    match self.load_program(&p, None) {
+                        Ok(()) => self.say("program reloaded"),
+                        Err(e) => self.fail(e),
+                    }
                 }
             }
             Action::BootKernel => {
-                self.msg = match self.boot_kernel() {
-                    Ok(()) => self.msg.clone(),
-                    Err(e) => e,
-                };
+                if let Err(e) = self.boot_kernel() {
+                    self.fail(e);
+                }
             }
             Action::AttachDisk => {
                 let cur = self.settings.disk.clone();
@@ -688,7 +815,7 @@ impl App {
             Action::Quit => self.quit = true,
             Action::CopyConsole => {
                 let t = self.console.text();
-                self.msg = if t.is_empty() { "the console is empty".into() } else { format!("copied {} characters (if your terminal allows it)", t.chars().count()) };
+                self.say(if t.is_empty() { "the console is empty".to_string() } else { format!("copied {} characters (if your terminal allows it)", t.chars().count()) });
                 if !t.is_empty() {
                     self.clipboard = Some(t);
                 }
@@ -703,6 +830,7 @@ impl App {
                     title: "Go to address".into(),
                     label: format!("Show {what} at (number, label, register or pc, e.g. 0x80001000, main+8, sp):"),
                     text: String::new(),
+                    cursor: 0,
                     kind: PromptKind::Goto,
                     error: String::new(),
                 });
@@ -718,6 +846,7 @@ impl App {
                     title: "Add breakpoint".into(),
                     label: "Stop when the program counter reaches (number or label):".into(),
                     text: String::new(),
+                    cursor: 0,
                     kind: PromptKind::AddBreakpoint,
                     error: String::new(),
                 });
@@ -739,7 +868,11 @@ impl App {
                     self.set_volume(0);
                 }
             }
-            Action::LayoutDebugger => self.layout = Layout::Debugger,
+            Action::LayoutDebugger => {
+                self.layout = Layout::Debugger;
+                self.zoom = false;
+            }
+            Action::ZoomPane => self.zoom = !self.zoom,
             Action::LayoutConsole => {
                 self.layout = Layout::Console;
                 self.focus = Focus::Console;
@@ -818,7 +951,7 @@ impl App {
                     }
                     PromptKind::AddBreakpoint => {
                         self.send(Cmd::Break(a, true));
-                        self.msg = format!("breakpoint at {}", self.symbols.describe(a));
+                        self.say(format!("breakpoint at {}", self.symbols.describe(a)));
                     }
                 }
                 self.modal = Modal::None;
@@ -843,22 +976,22 @@ impl App {
                 Purpose::SettingsFirmware => dlg.s.firmware = text,
                 _ => dlg.s.snapshot = text,
             }
+            dlg.cursor_to_end();
             self.modal = Modal::Settings(*dlg);
             return;
         }
         self.modal = Modal::None;
         match purpose {
             Purpose::Program => {
-                self.msg = match self.load_program(&path, None) {
-                    Ok(()) => self.msg.clone(),
-                    Err(e) => e,
-                };
+                if let Err(e) = self.load_program(&path, None) {
+                    self.fail(e);
+                }
             }
             Purpose::Disk | Purpose::SettingsDisk => {
                 let mut s = self.settings.clone();
                 s.disk = text;
                 match s.disk_spec() {
-                    Err(e) => self.msg = e,
+                    Err(e) => self.fail(e),
                     Ok(spec) => {
                         self.settings = s;
                         self.active.disk = self.settings.disk.clone();
@@ -899,41 +1032,45 @@ impl App {
         if boot_changed && new.boots() {
             // OpenSBI boot was turned on or its kernel changed: start the kernel
             let previous = std::mem::replace(&mut self.active, new);
-            self.msg = match self.boot_kernel() {
-                Ok(()) => "settings applied; booting the kernel".into(),
+            match self.boot_kernel() {
+                Ok(()) => self.say("settings applied; booting the kernel"),
                 Err(e) => {
                     self.active = previous; // what is still running keeps its settings
-                    e
+                    self.fail(e);
                 }
-            };
+            }
         } else if boot_changed && self.booted {
             // OpenSBI boot was turned off (or its kernel cleared) while the kernel runs: stop it
             self.active = new;
             self.backend = None;
             self.booted = false;
             self.snap = None;
-            self.msg = "OpenSBI boot is off: open a program to run".into();
+            self.say("OpenSBI boot is off: open a program to run");
         } else if self.backend.is_none() {
             self.active = new;
-            self.msg = "settings saved".into();
+            self.say("settings saved");
         } else if restart {
             self.active = new;
-            self.msg = match self.restart(None) {
-                Ok(()) => "settings applied; the machine was restarted".into(),
-                Err(e) => e,
-            };
+            match self.restart(None) {
+                Ok(()) => self.say("settings applied; the machine was restarted"),
+                Err(e) => self.fail(e),
+            }
         } else {
             self.active = new;
+            self.clear_msg();
             if disk_changed {
                 match self.settings.disk_spec() {
                     Ok(spec) => self.send(Cmd::Disk(spec)),
-                    Err(e) => self.msg = e,
+                    Err(e) => self.fail(e),
                 }
             }
-            self.msg = "settings applied".into();
+            if !self.msg_err {
+                self.say("settings applied");
+            }
         }
         if let Err(e) = saved {
-            self.msg = format!("{}; could not save them: {e}", self.msg);
+            let said = format!("{}; could not save them: {e}", self.msg);
+            self.fail(said);
         }
     }
 
@@ -955,7 +1092,6 @@ impl App {
         if self.menu.is_some() {
             return self.menu_key(k);
         }
-        self.msg.clear();
         // these work from every pane
         let global = match k.code {
             KeyCode::F(1) => Some(Action::Keys),
@@ -974,6 +1110,7 @@ impl App {
         match k.code {
             KeyCode::F(10) => return self.open_menu(0),
             KeyCode::F(2) => return self.cycle_focus(),
+            KeyCode::Char('z') if alt => return self.do_action(Action::ZoomPane),
             KeyCode::Char(c) if alt => {
                 if let Some(i) = MENUS.iter().position(|m| m.hot == c.to_ascii_lowercase()) {
                     return self.open_menu(i);
@@ -992,7 +1129,7 @@ impl App {
         }
         match self.focus {
             Focus::Console => {
-                let bytes = key_bytes(&k);
+                let bytes = key_bytes_for(&k, self.console.app_cursor());
                 if !bytes.is_empty() {
                     self.console_scroll = 0;
                     if let Some(b) = &self.backend {
@@ -1006,22 +1143,43 @@ impl App {
 
     pub fn on_paste(&mut self, text: String) {
         match &mut self.modal {
-            Modal::Prompt(p) => p.text.push_str(text.lines().next().unwrap_or("")),
-            Modal::Picker(p, _) => p.name.push_str(text.lines().next().unwrap_or("")),
-            Modal::Settings(d) => {
-                let f = d.field();
-                if let Some(t) = d.text_mut(f) {
-                    t.push_str(text.lines().next().unwrap_or(""));
-                }
+            Modal::Prompt(p) => {
+                input::insert_str(&mut p.text, &mut p.cursor, &text);
+                p.error.clear();
             }
-            Modal::Message(_) => {}
+            Modal::Picker(p, _) => {
+                if p.fresh {
+                    p.fresh = false;
+                    p.set_name(String::new());
+                }
+                input::insert_str(&mut p.name, &mut p.cursor, &text);
+            }
+            Modal::Settings(d) => d.paste(&text),
+            Modal::Message(_) | Modal::Confirm(_) => {}
             Modal::None => {
                 if self.focus == Focus::Console && self.menu.is_none() {
+                    // a program that asked for it (bash, vim) is told where the paste starts and ends
+                    let (open, close) = if self.console.bracketed_paste() { ("\x1b[200~", "\x1b[201~") } else { ("", "") };
                     if let Some(b) = &self.backend {
-                        b.key(text.replace("\r\n", "\n").replace('\r', "\n").as_bytes());
+                        b.key(format!("{open}{}{close}", text.replace("\r\n", "\n").replace('\r', "\n")).as_bytes());
                     }
                 }
             }
+        }
+    }
+
+    /// Quit, but ask first when a machine that is running or paused would be thrown away. This is
+    /// what the single `q` key does; Ctrl-Q and File > Quit are deliberate and quit at once.
+    fn request_quit(&mut self) {
+        if matches!(self.state(), Some(RunState::Running | RunState::Paused)) {
+            self.modal = Modal::Confirm(Confirm {
+                title: "Quit Pebble?".into(),
+                lines: vec!["The machine is still going; its state is lost on quit.".into(), "Ctrl-Q quits without asking.".into()],
+                yes: "Quit",
+                kind: ConfirmKind::Quit,
+            });
+        } else {
+            self.quit = true;
         }
     }
 
@@ -1057,7 +1215,8 @@ impl App {
                 }
             }
             KeyCode::Char('.') => self.do_action(Action::FollowPc),
-            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('q') => self.request_quit(),
+            KeyCode::Char('z') => self.do_action(Action::ZoomPane),
             KeyCode::Up => self.scroll_focused(-1),
             KeyCode::Down => self.scroll_focused(1),
             KeyCode::PageUp => self.scroll_focused(-page),
@@ -1152,11 +1311,27 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match std::mem::replace(&mut self.modal, Modal::None) {
             Modal::None => {}
-            Modal::Message(m) => {
-                if !matches!(k.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('q')) {
-                    self.modal = Modal::Message(m);
+            Modal::Message(mut m) => {
+                let page = m.rows.max(2) as i64 - 1;
+                match k.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('q') => return,
+                    KeyCode::Up => m.scroll_by(-1),
+                    KeyCode::Down => m.scroll_by(1),
+                    KeyCode::PageUp => m.scroll_by(-page),
+                    KeyCode::PageDown => m.scroll_by(page),
+                    KeyCode::Home => m.scroll_by(i64::MIN / 2),
+                    KeyCode::End => m.scroll_by(i64::MAX / 2),
+                    _ => {}
                 }
+                self.modal = Modal::Message(m);
             }
+            Modal::Confirm(c) => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.confirmed(c.kind),
+                // the key that asked is also a yes: `q` twice quits
+                KeyCode::Char('q') if c.kind == ConfirmKind::Quit => self.confirmed(c.kind),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {}
+                _ => self.modal = Modal::Confirm(c),
+            },
             Modal::Picker(mut p, ret) => match p.key(k) {
                 Outcome::Open => self.modal = Modal::Picker(p, ret),
                 Outcome::Cancel => self.modal = ret.map_or(Modal::None, |d| Modal::Settings(*d)),
@@ -1165,21 +1340,12 @@ impl App {
             Modal::Prompt(mut p) => match k.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter => self.submit_prompt(p),
-                KeyCode::Backspace => {
-                    p.text.pop();
-                    p.error.clear();
+                _ => {
+                    if input::edit(&mut p.text, &mut p.cursor, &k) {
+                        p.error.clear();
+                    }
                     self.modal = Modal::Prompt(p);
                 }
-                KeyCode::Char('u') if ctrl => {
-                    p.text.clear();
-                    self.modal = Modal::Prompt(p);
-                }
-                KeyCode::Char(c) if !ctrl => {
-                    p.text.push(c);
-                    p.error.clear();
-                    self.modal = Modal::Prompt(p);
-                }
-                _ => self.modal = Modal::Prompt(p),
             },
             Modal::Settings(mut d) => {
                 let f = d.field();
@@ -1192,13 +1358,18 @@ impl App {
                     KeyCode::Char(' ') if f.kind() == Kind::Choice || f.kind() == Kind::Bool => d.toggle(f),
                     KeyCode::F(4) => return self.browse_setting(d),
                     KeyCode::Char('b') if ctrl => return self.browse_setting(d),
-                    KeyCode::Char('u') if ctrl => d.clear_field(),
-                    KeyCode::Backspace => d.backspace(),
-                    KeyCode::Char(c) if !ctrl => d.type_char(c),
-                    _ => {}
+                    _ => {
+                        d.edit(&k);
+                    }
                 }
                 self.modal = Modal::Settings(d);
             }
+        }
+    }
+
+    fn confirmed(&mut self, kind: ConfirmKind) {
+        match kind {
+            ConfirmKind::Quit => self.quit = true,
         }
     }
 
@@ -1250,6 +1421,10 @@ impl App {
     fn wheel(&mut self, dir: i64, hit: Option<Hit>) {
         if let Modal::Picker(p, _) = &mut self.modal {
             p.scroll_by(3 * dir as i32);
+            return;
+        }
+        if let Modal::Message(m) = &mut self.modal {
+            m.scroll_by(3 * dir);
             return;
         }
         if !matches!(self.modal, Modal::None) || self.menu.is_some() {
@@ -1312,13 +1487,18 @@ impl App {
                     self.modal = Modal::Message(m);
                 }
             }
+            Modal::Confirm(c) => match hit {
+                Some(Hit::ConfirmYes) => self.confirmed(c.kind),
+                Some(Hit::ConfirmNo) => {}
+                _ => self.modal = Modal::Confirm(c),
+            },
             Modal::Picker(mut p, ret) => {
                 let outcome = match hit {
                     Some(Hit::PickRow(i)) if double => p.open_row(i),
                     Some(Hit::PickRow(i)) => {
                         p.select(i);
                         if let Some(e) = p.entries.get(i).filter(|e| !e.dir) {
-                            p.name = e.name.clone();
+                            p.set_name(e.name.clone());
                         }
                         Outcome::Open
                     }
@@ -1347,7 +1527,7 @@ impl App {
             },
             Modal::Settings(mut d) => match hit {
                 Some(Hit::SetField(i)) => {
-                    d.sel = i;
+                    d.select(i);
                     let f = FIELDS[i];
                     if matches!(f.kind(), Kind::Bool | Kind::Choice) {
                         d.toggle(f);
@@ -1355,7 +1535,7 @@ impl App {
                     self.modal = Modal::Settings(d);
                 }
                 Some(Hit::SetBrowse(i)) => {
-                    d.sel = i;
+                    d.select(i);
                     self.browse_setting(d);
                 }
                 Some(Hit::SetOk) => self.apply_settings(d),
@@ -1368,13 +1548,14 @@ impl App {
 
 pub fn help_message() -> Message {
     let l = |s: &str| s.to_string();
-    Message {
-        title: "Keys".into(),
-        lines: vec![
+    Message::new(
+        "Keys",
+        vec![
             l("Anywhere"),
             l("  F10 or Alt-F/E/M/V/H   open a menu          Ctrl-Q   quit"),
             l("  F3 open program   F4 attach disk   F2 next pane   F1 this help"),
             l("  F5 run   F6 pause   F7 step   F8 step 10   F9 reset"),
+            l("  Alt-Z zoom the focused pane to the whole screen (again to undo)"),
             l(""),
             l("Console pane (the guest's keyboard)"),
             l("  every key goes to the program, so Ctrl-C reaches it too."),
@@ -1383,30 +1564,35 @@ pub fn help_message() -> Message {
             l("Disassembly and memory panes (click one, or F2)"),
             l("  s step   S step 10   c continue   p pause   r reset"),
             l("  b toggle breakpoint at pc   g go to address   . follow pc"),
-            l("  f cycle the lower pane (memory, display, CSRs)"),
-            l("  arrows, PgUp, PgDn, mouse wheel scroll   Tab next pane   q quit"),
+            l("  f cycle the lower pane (memory, display, CSRs)   z zoom"),
+            l("  arrows, PgUp, PgDn, mouse wheel scroll   Tab next pane"),
+            l("  q quit (asks first while the machine is going)"),
             l("  click an address in the disassembly to set a breakpoint"),
             l(""),
             l("Menus and dialogs"),
             l("  Up/Down/Left/Right move, Enter picks, Esc closes; the mouse works"),
+            l("  Text fields: Left/Right/Home/End move, Del and Backspace delete,"),
+            l("    Ctrl-Left/Right or Alt-B/F by word, Ctrl-W word, Ctrl-U to start, Ctrl-K to end"),
             l("  File picker: type a name, Tab completes, Alt-Up parent, Alt-H hidden"),
             l("  Settings: Tab/Up/Down fields, Space toggles, F4 browse, Enter OK"),
             l("  Settings > Boot with OpenSBI: pick a kernel and initramfs to boot Linux"),
+            l(""),
+            l("This list scrolls: Up, Down, PgUp, PgDn, Home, End or the mouse wheel."),
         ],
-    }
+    )
 }
 
 pub fn about_message() -> Message {
-    Message {
-        title: "About Pebble".into(),
-        lines: vec![
+    Message::new(
+        "About Pebble",
+        vec![
             format!("Pebble {}", env!("CARGO_PKG_VERSION")),
             "A 64-bit RISC-V (RV64IMAC, Sv39) virtual computer with a".into(),
             "console, keyboard, timer, disk, sound and display.".into(),
             String::new(),
             "Run a program headless with `pebble run`; see `pebble help`.".into(),
         ],
-    }
+    )
 }
 
 /// A short name for the machine mode.

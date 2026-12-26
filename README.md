@@ -163,14 +163,29 @@ or the keyboard.
   a WAV file), whether a program starts running when loaded, and the snapshot file. They are checked before they are kept and are
   saved in `~/.config/pebble/config` (or `$PEBBLE_CONFIG`). Changing a disk or the volume takes effect at once; the
   other settings restart the machine.
+- **The console is a terminal emulator** (`src/tui/console.rs`, VT100/xterm style): escape sequences move the cursor,
+  clear and scroll parts of the screen, set colours (16, 256 and true colour) and attributes (bold, dim, italic,
+  underline, reverse, strike), use scroll regions, the alternate screen and the line-drawing characters, and set the
+  window title (shown on the pane's border). So `ls --color`, `top`, `less` and `vi` work. The screen is as big as the
+  pane and rows keep what was written to them when the pane shrinks; a copy gets the text whole. Keys are sent the way
+  xterm sends them: arrows in the guest's chosen mode, Ctrl/Alt/Shift with arrows and Delete, PgUp, PgDn, Insert,
+  Shift-Tab, F11 and F12 (F1 to F10 are the interface's); a paste is bracketed when the guest asks for that. The guest's
+  questions (where is the cursor, what are you) are answered, which is how BusyBox's `resize` and `vi` learn the size:
+  **run `resize` in the guest after the pane changes size** (the kernel's idea of the window cannot be changed from
+  outside; most programs fall back to 80 by 24 until then). Double-width characters and combining marks are not
+  handled, and a line feed also returns the carriage, as the UART consoles of bare-metal programs expect.
 - **The panes**: the *console* is the guest's keyboard and screen (the wheel scrolls back, the terminal's paste
   types into the guest); *registers* (changed ones are highlighted); *disassembly*, which follows the program counter
   until you scroll (click an address to set a breakpoint, `.` follows again); and *memory*, *display* or *CSRs*.
   Click a pane or press F2 to move the keyboard to it. With the console focused every key goes to the program, so
   only function keys, Alt-keys and Ctrl-Q are the interface's: F3 open, F4 attach disk, F5 run, F6 pause, F7 step,
-  F8 step 10, F9 reset, F1 keys. With the disassembly or memory focused: `s` `S` `c` `p` `b` `g` `.` `f` and the arrows.
+  F8 step 10, F9 reset, F1 keys. With the disassembly or memory focused: `s` `S` `c` `p` `b` `g` `.` `f` and the arrows;
+  `q` quits (after asking, while the machine is going; Ctrl-Q and File > Quit do not ask). Alt-Z (or `z`) zooms the
+  focused pane to the whole screen. In a window under 84 columns the registers and the lower pane have no room: zoom
+  to them with F2 and Alt-Z. Text fields (settings, file name, address) edit at a cursor: arrows, Home, End, Delete,
+  Ctrl-W, Ctrl-U, Ctrl-K, and Ctrl-Left/Right by word. Status messages fade after a few seconds; errors are red.
 - The machine runs on its own thread, so a program that spins or sleeps in `wfi` never freezes the interface.
-  The code is in `src/tui/` (`app` state and input, `ui` drawing, `machine` the worker, `picker`, `settings`).
+  The code is in `src/tui/` (`app` state and input, `ui` drawing, `machine` the worker, `picker`, `settings`, `input` line editing).
 
 ## Command line
 
